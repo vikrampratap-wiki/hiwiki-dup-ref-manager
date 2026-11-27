@@ -528,8 +528,8 @@ function extractDiffBreakdown(refContent) {
     const pageVals = extractBalancedParamValue(refContent, _DIFF_PAGE_PARAMS);
     if (pageVals.length > 0) {
         const canonPageVals = pageVals.map(function (v) {
-            // Preserve nested template/wikilink markup verbatim while normalizing plain numeric ranges
-            if (v.indexOf('{{') !== -1 || v.indexOf('[[') !== -1) {
+            // Preserve nested template, wikilink, quotes, HTML, or external URL link markup verbatim while normalizing plain numeric ranges
+            if (/[<>{}\[\]|="']|(?:https?:)?\/\//i.test(v)) {
                 hasNestedPageMarkup = true;
                 return v.replace(/\s+/g, ' ').trim().toLowerCase();
             }
@@ -579,6 +579,62 @@ function extractDiffBreakdown(refContent) {
 
     const uncommentedRef = refContent.replace(/<!--[\s\S]*?-->/g, ' ');
     const proseInput = _stripNonLocatorTemplateParamValues(uncommentedRef);
+
+    // Protect volume/part/edition tokens embedded inside |title= or |series= (e.g. 'Vol. 7' vs 'Vol. 8')
+    if (/(?:volumes?|vol\.?|parts?|pt\.?|books?|tome|editions?|ed\.?|खंड|खं|भाग|अंक|संस्करण)/i.test(uncommentedRef)) {
+        const titleSeriesVals = extractBalancedParamValue(uncommentedRef, ['title', 'trans-title', 'series', 'शीर्षक']);
+        if (titleSeriesVals.length > 0) {
+            const titleVols = [];
+            const tVolRe = /(?:^|[\s(,;\[])((?:volumes?|vol\.?|parts?|pt\.?|books?|tome|editions?|ed\.?|खंड|खं[.\u0970]?|भाग|अंक|संस्करण)\s*[:.\-\s]*(?:[0-9\u0966-\u096F]+|[ivxlcdm]{1,6}))(?=$|[\s).,;\]])/gi;
+            const joinedTitles = titleSeriesVals.join(' ');
+            let tvm;
+            while ((tvm = tVolRe.exec(joinedTitles)) !== null) {
+                const normTv = _toAsciiDigits(tvm[1]).toLowerCase().replace(/[:.\u0970]+/g, ' ').replace(/\s+/g, ' ').trim();
+                if (normTv && titleVols.indexOf(normTv) === -1) {
+                    titleVols.push(normTv);
+                }
+            }
+            if (titleVols.length > 0) {
+                const tvEntry = 'titlevol:' + titleVols.join(',');
+                allDiffs.push(tvEntry);
+                nonPageDiffs.push(tvEntry);
+            }
+        }
+    }
+
+    // Extract page-pinning locators inside primary scan URLs (Google Books &pg=, Archive.org /page/, HathiTrust seq=, PDF #page=)
+    if (/books\.google\.|archive\.org\/details\/|babel\.hathitrust\.org\/|\.pdf#/i.test(uncommentedRef)) {
+        const urlPinSource = uncommentedRef
+            .replace(/\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?webarchive\b[^}]*\}\}/gi, ' ')
+            .replace(/\|\s*archive-?url\s*=\s*[^|}\]]*/gi, ' ');
+        const urlPages = [];
+        let um;
+        const gbPageRe = /https?:\/\/(?:www\.)?books\.google\.[^\s|}\]<>"]*[?&](?:pg|lpg)=([a-z]{0,3}\d+)/gi;
+        while ((um = gbPageRe.exec(urlPinSource)) !== null) {
+            const tok = 'gb:' + um[1].toLowerCase();
+            if (urlPages.indexOf(tok) === -1) urlPages.push(tok);
+        }
+        const iaPageRe = /https?:\/\/(?:www\.)?archive\.org\/details\/[^/\s|}\]<>"]+\/page\/([a-z]?\d+)/gi;
+        while ((um = iaPageRe.exec(urlPinSource)) !== null) {
+            const tok = 'ia:' + um[1].toLowerCase();
+            if (urlPages.indexOf(tok) === -1) urlPages.push(tok);
+        }
+        const htPageRe = /https?:\/\/babel\.hathitrust\.org\/[^\s|}\]<>"]*[?&;]seq=(\d+)/gi;
+        while ((um = htPageRe.exec(urlPinSource)) !== null) {
+            const tok = 'ht:' + um[1];
+            if (urlPages.indexOf(tok) === -1) urlPages.push(tok);
+        }
+        const pdfPageRe = /\.pdf#(?:page|p)=(\d+)/gi;
+        while ((um = pdfPageRe.exec(urlPinSource)) !== null) {
+            const tok = 'pdf:' + um[1];
+            if (urlPages.indexOf(tok) === -1) urlPages.push(tok);
+        }
+        if (urlPages.length > 0) {
+            const upEntry = 'urlpage:' + urlPages.join(',');
+            allDiffs.push(upEntry);
+            nonPageDiffs.push(upEntry);
+        }
+    }
 
     // Protect verbatim prose quotes outside templates (e.g. 'उद्धरण: "..."') inside nonPageDiffKey
     const outsideTemplateProse = _stripTopLevelTemplates(uncommentedRef);

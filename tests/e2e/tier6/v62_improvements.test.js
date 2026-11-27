@@ -737,3 +737,62 @@ test('v6.3 visualPreview + UI: ensures preview reflist, sanitizes HTML, and supp
     assert.equal(doc.getElementById('drm-sandbox-visual-wrap').style.display, '');
     assert.ok(doc.getElementById('drm-sandbox-visual-content').querySelector('.drm-vdiff-container'));
 });
+
+test('v6.4 proactive guards: blocks Archive.org/Google Books/PDF deep page links in {{rp}}, differing title volumes, typo-ISBN different books/authors, and conflicting editions', () => {
+    // 1. Archive.org [https://.../page/76 76]–77 must NOT produce broken {{rp|[https //archive org...]}},
+    //    while identical page links still consolidate safely without touching the URL
+    const iaWt = [
+        'अ<ref>{{cite book|last=Jaffrelot|title=Dr Ambedkar|url=https://archive.org/details/drambedkaruntouc0000jaff|isbn=1850654492|page=[https://archive.org/details/drambedkaruntouc0000jaff/page/4 4]}}</ref>',
+        'ब<ref>{{cite book|last=Jaffrelot|title=Dr Ambedkar|url=https://archive.org/details/drambedkaruntouc0000jaff|isbn=1850654492|pages=[https://archive.org/details/drambedkaruntouc0000jaff/page/76 76]–77}}</ref>',
+        'स<ref>{{cite book|last=Jaffrelot|title=Dr Ambedkar|url=https://archive.org/details/drambedkaruntouc0000jaff|isbn=978-1-85065-449-0|pages=[https://archive.org/details/drambedkaruntouc0000jaff/page/76 76]–77}}</ref>',
+        'द<ref>{{cite book|last=Jaffrelot|title=Dr Ambedkar|url=https://archive.org/details/drambedkaruntouc0000jaff|isbn=1850654492|pages=[https://archive.org/details/drambedkaruntouc0000jaff/page/154 154]–155}}</ref>'
+    ].join(' ');
+    const iaRes = consolidateDuplicateRefsInWikitext(iaWt, 'url_and_sim', 0, false, { useRpTemplate: true });
+    assert.equal(iaRes.changed, true);
+    assert.equal(iaRes.mergedCount, 1);
+    assert.equal(iaRes.details[0].isRpCluster, false);
+    assert.ok(!iaRes.newWikitext.includes('{{rp|'));
+    assert.ok(iaRes.newWikitext.includes('page/4 4]'));
+    assert.ok(iaRes.newWikitext.includes('page/154 154]–155'));
+
+    // 2. Deep page-pinned Google Books (&pg=), Archive.org (/page/), HathiTrust (seq=), and PDF (#page=) stay separate even without |page=
+    const urlPinnedWt = [
+        'क<ref>{{cite book|url=https://books.google.com/books?id=XYZ&pg=PA37|isbn=9788171542376}}</ref>',
+        'ख<ref>{{cite book|url=https://books.google.com/books?id=XYZ&pg=PA403|isbn=9788171542376}}</ref>',
+        'ग<ref>{{cite web|url=https://example.org/doc.pdf#page=12|doi=10.1000/x}}</ref>',
+        'घ<ref>{{cite web|url=https://example.org/doc.pdf#page=55|doi=10.1000/x}}</ref>'
+    ].join(' ');
+    assert.equal(consolidateDuplicateRefsInWikitext(urlPinnedWt, 'url_and_sim', 0, false, { useRpTemplate: true }).changed, false);
+    assert.equal(consolidateDuplicateRefsInWikitext(urlPinnedWt, 'url_and_sim', 0, false, { useRpTemplate: false }).changed, false);
+
+    // 3. Volume/Part embedded inside |title= (Vol. 7 vs Vol. 8, खंड १ vs खंड २) never merges
+    const titleVolWt = [
+        'अ<ref>{{cite book|title=Ambedkar (Vol. 7)|isbn=9789380092300|pages=10}}</ref>',
+        'ब<ref>{{cite book|title=Ambedkar (Vol. 8)|isbn=9789380092300|pages=10}}</ref>',
+        'स<ref>{{cite book|title=इतिहास (खंड १)|author=शर्मा|pages=20}}</ref>',
+        'द<ref>{{cite book|title=इतिहास (खंड २)|author=शर्मा|pages=30}}</ref>'
+    ].join(' ');
+    assert.equal(consolidateDuplicateRefsInWikitext(titleVolWt, 'url_and_sim', 0, false, { useRpTemplate: false }).changed, false);
+    assert.equal(consolidateDuplicateRefsInWikitext(titleVolWt, 'url_and_sim', 0, false, { useRpTemplate: true }).changed, false);
+
+    // 4. Conflicting book years/editions, differing titles sharing a typo ISBN, differing authors, and non-numeric |at= never use {{rp}}
+    const unsafeRpWt = [
+        'क<ref>{{cite book|last=Keer|title=Dr Ambedkar|year=1971|isbn=8171542379|pages=37–38}}</ref>',
+        'ख<ref>{{cite book|last=Keer|title=Dr Ambedkar|year=2005|isbn=8171542379|pages=403–404}}</ref>',
+        'ग<ref>{{cite book|last=जाधव|title=प्रज्ञा महामानवाची (खंड २)|isbn=9789380092300|pages=344–350}}</ref>',
+        'घ<ref>{{cite book|last=जाधव|title=बोल महामानवाचे|isbn=9789380092300|pages=5}}</ref>',
+        'ङ<ref>{{cite book|last=शर्मा|title=एक ग्रंथ|isbn=9788100000096|pages=10}}</ref>',
+        'च<ref>{{cite book|last=कांबळे|title=एक ग्रंथ|isbn=9788100000096|pages=20}}</ref>',
+        'छ<ref>{{cite web|url=https://ex.org/note|title=Report|at=Appendix table summary}}</ref>',
+        'ज<ref>{{cite web|url=https://ex.org/note|title=Report|at=Closing remarks section}}</ref>'
+    ].join(' ');
+    const unsafeRes = consolidateDuplicateRefsInWikitext(unsafeRpWt, 'url_and_sim', 0, false, { useRpTemplate: true });
+    assert.equal(unsafeRes.changed, false);
+
+    // 5. Same edition + same book + plain numeric pages STILL merges cleanly when useRpTemplate=true
+    const safeSameEditionWt = 'एक<ref>{{Cite book|title=Dr. Ambedkar (Vol. 7)|last=Khairmode|year=1985|pages=273}}</ref> दो<ref>{{Cite book|title=Dr. Ambedkar (Vol. 7)|last=Khairmode|year=1985|pages=245}}</ref>';
+    const safeRes = consolidateDuplicateRefsInWikitext(safeSameEditionWt, 'url_and_sim', 0, false, { useRpTemplate: true });
+    assert.equal(safeRes.changed, true);
+    assert.ok(safeRes.newWikitext.includes('{{rp|273}}'));
+    assert.ok(safeRes.newWikitext.includes('{{rp|245}}'));
+});

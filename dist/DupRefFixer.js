@@ -1656,8 +1656,8 @@ function extractDiffBreakdown(refContent) {
     const pageVals = extractBalancedParamValue(refContent, _DIFF_PAGE_PARAMS);
     if (pageVals.length > 0) {
         const canonPageVals = pageVals.map(function (v) {
-            // Preserve nested template/wikilink markup verbatim while normalizing plain numeric ranges
-            if (v.indexOf('{{') !== -1 || v.indexOf('[[') !== -1) {
+            // Preserve nested template, wikilink, quotes, HTML, or external URL link markup verbatim while normalizing plain numeric ranges
+            if (/[<>{}\[\]|="']|(?:https?:)?\/\//i.test(v)) {
                 hasNestedPageMarkup = true;
                 return v.replace(/\s+/g, ' ').trim().toLowerCase();
             }
@@ -1707,6 +1707,62 @@ function extractDiffBreakdown(refContent) {
 
     const uncommentedRef = refContent.replace(/<!--[\s\S]*?-->/g, ' ');
     const proseInput = _stripNonLocatorTemplateParamValues(uncommentedRef);
+
+    // Protect volume/part/edition tokens embedded inside |title= or |series= (e.g. 'Vol. 7' vs 'Vol. 8')
+    if (/(?:volumes?|vol\.?|parts?|pt\.?|books?|tome|editions?|ed\.?|खंड|खं|भाग|अंक|संस्करण)/i.test(uncommentedRef)) {
+        const titleSeriesVals = extractBalancedParamValue(uncommentedRef, ['title', 'trans-title', 'series', 'शीर्षक']);
+        if (titleSeriesVals.length > 0) {
+            const titleVols = [];
+            const tVolRe = /(?:^|[\s(,;\[])((?:volumes?|vol\.?|parts?|pt\.?|books?|tome|editions?|ed\.?|खंड|खं[.\u0970]?|भाग|अंक|संस्करण)\s*[:.\-\s]*(?:[0-9\u0966-\u096F]+|[ivxlcdm]{1,6}))(?=$|[\s).,;\]])/gi;
+            const joinedTitles = titleSeriesVals.join(' ');
+            let tvm;
+            while ((tvm = tVolRe.exec(joinedTitles)) !== null) {
+                const normTv = _toAsciiDigits(tvm[1]).toLowerCase().replace(/[:.\u0970]+/g, ' ').replace(/\s+/g, ' ').trim();
+                if (normTv && titleVols.indexOf(normTv) === -1) {
+                    titleVols.push(normTv);
+                }
+            }
+            if (titleVols.length > 0) {
+                const tvEntry = 'titlevol:' + titleVols.join(',');
+                allDiffs.push(tvEntry);
+                nonPageDiffs.push(tvEntry);
+            }
+        }
+    }
+
+    // Extract page-pinning locators inside primary scan URLs (Google Books &pg=, Archive.org /page/, HathiTrust seq=, PDF #page=)
+    if (/books\.google\.|archive\.org\/details\/|babel\.hathitrust\.org\/|\.pdf#/i.test(uncommentedRef)) {
+        const urlPinSource = uncommentedRef
+            .replace(/\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?webarchive\b[^}]*\}\}/gi, ' ')
+            .replace(/\|\s*archive-?url\s*=\s*[^|}\]]*/gi, ' ');
+        const urlPages = [];
+        let um;
+        const gbPageRe = /https?:\/\/(?:www\.)?books\.google\.[^\s|}\]<>"]*[?&](?:pg|lpg)=([a-z]{0,3}\d+)/gi;
+        while ((um = gbPageRe.exec(urlPinSource)) !== null) {
+            const tok = 'gb:' + um[1].toLowerCase();
+            if (urlPages.indexOf(tok) === -1) urlPages.push(tok);
+        }
+        const iaPageRe = /https?:\/\/(?:www\.)?archive\.org\/details\/[^/\s|}\]<>"]+\/page\/([a-z]?\d+)/gi;
+        while ((um = iaPageRe.exec(urlPinSource)) !== null) {
+            const tok = 'ia:' + um[1].toLowerCase();
+            if (urlPages.indexOf(tok) === -1) urlPages.push(tok);
+        }
+        const htPageRe = /https?:\/\/babel\.hathitrust\.org\/[^\s|}\]<>"]*[?&;]seq=(\d+)/gi;
+        while ((um = htPageRe.exec(urlPinSource)) !== null) {
+            const tok = 'ht:' + um[1];
+            if (urlPages.indexOf(tok) === -1) urlPages.push(tok);
+        }
+        const pdfPageRe = /\.pdf#(?:page|p)=(\d+)/gi;
+        while ((um = pdfPageRe.exec(urlPinSource)) !== null) {
+            const tok = 'pdf:' + um[1];
+            if (urlPages.indexOf(tok) === -1) urlPages.push(tok);
+        }
+        if (urlPages.length > 0) {
+            const upEntry = 'urlpage:' + urlPages.join(',');
+            allDiffs.push(upEntry);
+            nonPageDiffs.push(upEntry);
+        }
+    }
 
     // Protect verbatim prose quotes outside templates (e.g. 'उद्धरण: "..."') inside nonPageDiffKey
     const outsideTemplateProse = _stripTopLevelTemplates(uncommentedRef);
@@ -3178,6 +3234,80 @@ function _computeClusterMinSimPct(cluster) {
     return minPair;
 }
 
+function _isSafeRpPageText(pageRangeText) {
+    if (!pageRangeText) return true;
+    const txt = String(pageRangeText).trim();
+    if (!txt || txt.length > 35) return false;
+    if (/[<>\[\]{}|="']|(?:https?:)?\/\//i.test(txt)) return false;
+    if (!/(?:\d|[\u0966-\u096F]|^(?:[ivxlcdm]+(?:\s*[–—\-]\s*[ivxlcdm]+)?)$)/i.test(txt)) return false;
+    return true;
+}
+
+function _extractJoinedParamForRpGuard(content, paramNames) {
+    const vals = extractBalancedParamValue(content || '', paramNames);
+    return vals.length > 0 ? vals.join(' ').replace(/\s+/g, ' ').trim().toLowerCase() : '';
+}
+
+function _extractRefPubYearForRpGuard(content) {
+    const vals = extractBalancedParamValue(content || '', ['year', 'date', 'edition', 'संस्करण']);
+    if (!vals.length) return '';
+    const yr = vals[0].match(/\b(1[89]\d{2}|20\d{2})\b/);
+    if (yr) return yr[1];
+    return vals[0].replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function _tokensOrSimCompatibleForRp(v1, v2, minPct) {
+    if (!v1 || !v2 || v1 === v2) return true;
+    const t1 = v1.split(/[\s,;.&()]+/).filter(function (w) { return w.length >= 2; });
+    const t2 = v2.split(/[\s,;.&()]+/).filter(function (w) { return w.length >= 2; });
+    for (let i = 0; i < t1.length; i++) {
+        if (t2.indexOf(t1[i]) !== -1) return true;
+    }
+    return calculateSimilarityPct(v1, v2, minPct) >= minPct;
+}
+
+function _isSameWorkAndEditionForRp(baseRef, candRef) {
+    if (!baseRef.pageRangeText && !candRef.pageRangeText) return false;
+    if (!_isSafeRpPageText(baseRef.pageRangeText) || !_isSafeRpPageText(candRef.pageRangeText)) {
+        return false;
+    }
+    const y1 = _extractRefPubYearForRpGuard(baseRef.content);
+    const y2 = _extractRefPubYearForRpGuard(candRef.content);
+    if (y1 && y2 && y1 !== y2) {
+        return false;
+    }
+    const t1 = _extractJoinedParamForRpGuard(baseRef.content, ['title', 'शीर्षक']);
+    const t2 = _extractJoinedParamForRpGuard(candRef.content, ['title', 'शीर्षक']);
+    if (t1 && t2 && t1 !== t2 && calculateSimilarityPct(t1, t2, 55) < 55) {
+        return false;
+    }
+    const a1 = _extractJoinedParamForRpGuard(baseRef.content, ['last', 'last1', 'author', 'author1', 'editor', 'editor1', 'लेखक']);
+    const a2 = _extractJoinedParamForRpGuard(candRef.content, ['last', 'last1', 'author', 'author1', 'editor', 'editor1', 'लेखक']);
+    if (!_tokensOrSimCompatibleForRp(a1, a2, 55)) {
+        return false;
+    }
+    const pub1 = _extractJoinedParamForRpGuard(baseRef.content, ['journal', 'newspaper', 'magazine', 'work', 'website', 'पत्रिका']);
+    const pub2 = _extractJoinedParamForRpGuard(candRef.content, ['journal', 'newspaper', 'magazine', 'work', 'website', 'पत्रिका']);
+    if (!_tokensOrSimCompatibleForRp(pub1, pub2, 60)) {
+        return false;
+    }
+    return true;
+}
+
+function _getLazyStrippedNorm(refObj) {
+    if (refObj.strippedNorm === undefined) {
+        refObj.strippedNorm = _normalizeRefContentForExactMatch(stripPageLocatorsForRp(refObj.content));
+    }
+    return refObj.strippedNorm;
+}
+
+function _getLazyIsSingleCiteOrHarv(refObj) {
+    if (refObj.isSingleCiteOrHarv === undefined) {
+        refObj.isSingleCiteOrHarv = _isSingleTopLevelHarvOrCiteTemplate(refObj.content);
+    }
+    return refObj.isSingleCiteOrHarv;
+}
+
 function _areRefsCompatibleForClustering(baseRef, candRef, criteria, minSim, useRpTemplate) {
     if (baseRef.group !== candRef.group) return { match: false, rpNeeded: false };
 
@@ -3221,21 +3351,24 @@ function _areRefsCompatibleForClustering(baseRef, candRef, criteria, minSim, use
         const rpCompatible = Boolean(useRpTemplate) &&
             !baseRef.hasNestedPageMarkup &&
             !candRef.hasNestedPageMarkup &&
-            baseRef.nonPageDiffKey === candRef.nonPageDiffKey;
+            baseRef.nonPageDiffKey === candRef.nonPageDiffKey &&
+            _isSameWorkAndEditionForRp(baseRef, candRef);
 
         if (rpCompatible) {
-            const bothSingleTpl = baseRef.isSingleCiteOrHarv && candRef.isSingleCiteOrHarv;
+            const bothSingleTpl = _getLazyIsSingleCiteOrHarv(baseRef) && _getLazyIsSingleCiteOrHarv(candRef);
+            const sBase = _getLazyStrippedNorm(baseRef);
+            const sCand = _getLazyStrippedNorm(candRef);
             if (bothSingleTpl) {
                 const reqSim = baseRef.isGenericRoot ? Math.max(minSim, 80) : minSim;
-                if (reqSim <= 0 || calculateSimilarityPct(baseRef.strippedNorm, candRef.strippedNorm, reqSim) >= reqSim) {
+                if (reqSim <= 0 || calculateSimilarityPct(sBase, sCand, reqSim) >= reqSim) {
                     return { match: true, rpNeeded: true };
                 }
             } else {
                 const reqProseSim = Math.max(minSim, 80);
                 if (
-                    baseRef.strippedNorm &&
-                    candRef.strippedNorm &&
-                    calculateSimilarityPct(baseRef.strippedNorm, candRef.strippedNorm, reqProseSim) >= reqProseSim
+                    sBase &&
+                    sCand &&
+                    calculateSimilarityPct(sBase, sCand, reqProseSim) >= reqProseSim
                 ) {
                     return { match: true, rpNeeded: true };
                 }
@@ -3256,18 +3389,19 @@ function _areRefsCompatibleForClustering(baseRef, candRef, criteria, minSim, use
         baseRef.nonPageDiffKey === candRef.nonPageDiffKey &&
         baseRef.diffKey !== candRef.diffKey &&
         (baseRef.pageRangeText || candRef.pageRangeText) &&
-        baseRef.isSingleCiteOrHarv &&
-        candRef.isSingleCiteOrHarv &&
-        baseRef.strippedNorm &&
-        candRef.strippedNorm &&
-        baseRef.strippedNorm.length >= 15
+        _getLazyIsSingleCiteOrHarv(baseRef) &&
+        _getLazyIsSingleCiteOrHarv(candRef)
     ) {
-        const reqTplSim = Math.max(minSim, 90);
-        if (
-            baseRef.strippedNorm === candRef.strippedNorm ||
-            calculateSimilarityPct(baseRef.strippedNorm, candRef.strippedNorm, reqTplSim) >= reqTplSim
-        ) {
-            return { match: true, rpNeeded: true };
+        const sBase = _getLazyStrippedNorm(baseRef);
+        const sCand = _getLazyStrippedNorm(candRef);
+        if (sBase && sCand && sBase.length >= 15 && _isSameWorkAndEditionForRp(baseRef, candRef)) {
+            const reqTplSim = Math.max(minSim, 90);
+            if (
+                sBase === sCand ||
+                calculateSimilarityPct(sBase, sCand, reqTplSim) >= reqTplSim
+            ) {
+                return { match: true, rpNeeded: true };
+            }
         }
     }
 
@@ -3292,14 +3426,13 @@ function _hasUnresolvedDuplicateRefs(wikitext, useRpTemplate) {
         const item = {
             name: tk.name || '',
             group: tk.group || '',
+            content: tk.content,
             normContent: _normalizeRefContentForExactMatch(tk.content),
-            strippedNorm: _normalizeRefContentForExactMatch(stripPageLocatorsForRp(tk.content)),
             targetKey: target.key,
             clusterKey: canonicalClusterTargetKey(target.key),
             isGenericRoot: target.isGenericRoot,
             isWikipediaPrimary: target.isWikipediaPrimary,
             isComposite: isCompositeCitationWikitext(tk.content),
-            isSingleCiteOrHarv: _isSingleTopLevelHarvOrCiteTemplate(tk.content),
             diffKey: bd.fullDiffKey,
             nonPageDiffKey: bd.nonPageDiffKey,
             pageRangeText: bd.pageRangeText,
@@ -3381,7 +3514,6 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
             }
 
             const normContent = _normalizeRefContentForExactMatch(rawTk.content);
-            const strippedContent = stripPageLocatorsForRp(rawTk.content);
             const bd = extractDiffBreakdown(rawTk.content);
 
             refTokens.push({
@@ -3392,7 +3524,6 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
                 ldrRangeId: rawTk.ldrRangeId,
                 isWikipediaPrimary: target.isWikipediaPrimary,
                 isComposite: isCompositeCitationWikitext(rawTk.content),
-                isSingleCiteOrHarv: _isSingleTopLevelHarvOrCiteTemplate(rawTk.content),
                 name: rawTk.name,
                 group: rawTk.group,
                 follow: rawTk.follow,
@@ -3400,7 +3531,6 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
                 extraAttrsRaw: rawTk.extraAttrsRaw,
                 content: rawTk.content,
                 normContent: normContent,
-                strippedNorm: _normalizeRefContentForExactMatch(strippedContent),
                 primaryUrl: target.url,
                 targetKey: target.key,
                 clusterKey: canonicalClusterTargetKey(target.key),
@@ -3558,7 +3688,12 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
         }
 
         function buildMemberRpSuffix(member) {
-            if (!clusterObj.isRpCluster || !member.pageRangeText || _hasImmediatelyFollowingRp(wikitext, member.end)) {
+            if (
+                !clusterObj.isRpCluster ||
+                !member.pageRangeText ||
+                !_isSafeRpPageText(member.pageRangeText) ||
+                _hasImmediatelyFollowingRp(wikitext, member.end)
+            ) {
                 return '';
             }
             return '{{rp|' + member.pageRangeText + '}}';
