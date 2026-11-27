@@ -1,0 +1,25 @@
+{
+  "name": "hiwiki-dup-ref-manager",
+  "version": "6.0.0",
+  "description": "Hindi Wikipedia Unified Duplicate Reference Manager (द्विरुक्त सन्दर्भ प्रबन्धक) — modular core engine, DOM/UI integration, automated test suite, and single-file userscript bundle.",
+  "main": "dist/DupRefFixer.js",
+  "scripts": {
+    "build": "node scripts/build.js",
+    "test": "node --test \"tests/**/*.test.js\""
+  },
+  "keywords": [
+    "wikipedia",
+    "hiwiki",
+    "mediawiki",
+    "userscript",
+    "citations",
+    "references"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "devDependencies": {
+    "jsdom": "^31.0.1"
+  }
+}

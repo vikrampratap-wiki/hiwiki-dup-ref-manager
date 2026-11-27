@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Teamwork & internal orchestration metadata
+.agents/
+PROJECT.md
+TEST_INFRA.md
+TEST_READY.md
+DEAD_ENDS.md
+GATE_STATUS.md
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+
+# Keep dist/DupRefFixer.js tracked for Hindi Wikipedia deployment
+!dist/
+!dist/DupRefFixer.js

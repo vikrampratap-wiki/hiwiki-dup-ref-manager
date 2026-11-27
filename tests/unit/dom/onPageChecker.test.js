@@ -1,0 +1,220 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { JSDOM } = require('jsdom');
+
+const {
+    findReferenceSections,
+    initOnPageDuplicateChecker
+} = require('../../../src/dom/onPageChecker');
+
+test('findReferenceSections handles modern .mw-heading, legacy h2>span without climbing to .mw-parser-output, h3, and bare ol.references', () => {
+    const dom = new JSDOM(`<!DOCTYPE html><html><body>
+        <div class="mw-parser-output">
+            <div class="mw-heading mw-heading2"><h2 id="टिप्पणियाँ">टिप्पणियाँ</h2></div>
+            <div class="mw-references-wrap">
+                <ol class="references">
+                    <li id="n1"><span class="reference-text"><a href="https://a.example.com/1">Note 1</a></span></li>
+                </ol>
+            </div>
+
+            <h2><span class="mw-headline" id="सन्दर्भ">सन्दर्भ</span></h2>
+            <div class="reflist">
+                <ol class="references">
+                    <li id="r1"><span class="reference-text"><a href="https://b.example.com/2">Ref 1</a></span></li>
+                </ol>
+            </div>
+
+            <div class="mw-heading mw-heading3"><h3 id="सन्दर्भ_सूची">सन्दर्भ सूची</h3></div>
+            <ol class="references">
+                <li id="b1"><span class="reference-text"><a href="https://c.example.com/3">Bare 1</a></span></li>
+            </ol>
+        </div>
+    </body></html>`);
+
+    const sections = findReferenceSections(dom.window.document);
+    assert.equal(sections.length, 3);
+
+    assert.equal(sections[0].headingEl.id, 'टिप्पणियाँ');
+    assert.ok(sections[0].containerEl.classList.contains('mw-heading'));
+    assert.ok(sections[0].reflistEl.classList.contains('mw-references-wrap'));
+
+    assert.equal(sections[1].headingEl.tagName, 'H2');
+    assert.equal(sections[1].containerEl.tagName, 'H2');
+    assert.ok(!sections[1].containerEl.classList.contains('mw-parser-output'));
+    assert.ok(sections[1].reflistEl.classList.contains('reflist'));
+
+    assert.equal(sections[2].headingEl.id, 'सन्दर्भ_सूची');
+    assert.ok(sections[2].containerEl.classList.contains('mw-heading3'));
+    assert.equal(sections[2].reflistEl.tagName, 'OL');
+});
+
+test('initOnPageDuplicateChecker injects per-section tables, supports hover/toggle, and formats 2-arg mw.Api errors cleanly', async () => {
+    const dom = new JSDOM(`<!DOCTYPE html><html><body>
+        <div class="mw-parser-output">
+            <div class="mw-heading mw-heading2"><h2 id="टिप्पणियाँ">टिप्पणियाँ</h2></div>
+            <ol class="references">
+                <li id="n1"><span class="reference-text"><a href="https://note.example.com/a">Note A</a></span></li>
+                <li id="n2"><span class="reference-text"><a href="https://note.example.com/a">Note A</a></span></li>
+            </ol>
+
+            <h2><span class="mw-headline" id="सन्दर्भ">सन्दर्भ</span></h2>
+            <div class="reflist">
+                <ol class="references">
+                    <li id="r1"><span class="reference-text"><a href="https://news.example.com/1">Story 1</a></span></li>
+                    <li id="r2"><span class="reference-text"><a href="https://news.example.com/1">Story 1</a></span></li>
+                </ol>
+            </div>
+        </div>
+    </body></html>`);
+
+    const doc = dom.window.document;
+    const notifications = [];
+    const cssInjected = [];
+
+    const mockMw = {
+        config: {
+            get(key) {
+                if (key === 'wgPageName') return 'भारत_परीक्षण';
+                if (key === 'wgCategories') return [];
+                return null;
+            }
+        },
+        util: {
+            addCSS(css) { cssInjected.push(css); },
+            getUrl(title, params) {
+                return '/wiki/' + title + '?' + new URLSearchParams(params || {}).toString();
+            }
+        },
+        notify(msg, opts) {
+            notifications.push({ msg, opts });
+        },
+        Api: function () {
+            return {
+                get() {
+                    // Simulate jQuery Deferred 2-argument rejection
+                    return {
+                        then(_ok, fail) {
+                            fail('editconflict', { error: { code: 'editconflict', info: 'संपादन टकराव।' } });
+                        }
+                    };
+                }
+            };
+        }
+    };
+
+    await initOnPageDuplicateChecker(doc, mockMw);
+
+    const tables = doc.querySelectorAll('.duplicate-references-table');
+    assert.equal(tables.length, 2);
+    assert.equal(cssInjected.length, 1);
+
+    // Check section 1 table is inserted immediately before its bare <ol class="references">
+    assert.ok(tables[0].nextElementSibling.matches('ol.references'));
+    // Check section 2 table is inserted immediately before div.reflist
+    assert.ok(tables[1].nextElementSibling.classList.contains('reflist'));
+
+    // Verify hover highlight on ref link
+    const refLink = tables[1].querySelector('a[href="#r1"]');
+    assert.ok(refLink);
+    refLink.dispatchEvent(new dom.window.Event('mouseover'));
+    assert.ok(doc.getElementById('r1').classList.contains('duplicate-citation-hover'));
+    assert.ok(doc.getElementById('r2').classList.contains('duplicate-citation-highlight'));
+    refLink.dispatchEvent(new dom.window.Event('mouseout'));
+    assert.ok(!doc.getElementById('r1').classList.contains('duplicate-citation-hover'));
+    assert.ok(!doc.getElementById('r2').classList.contains('duplicate-citation-highlight'));
+
+    // Verify collapse toggle
+    const toggle = tables[0].querySelector('.drm-onpage-toggle a');
+    const detailRow = tables[0].querySelectorAll('tr')[1];
+    assert.equal(toggle.textContent, 'छुपाएँ');
+    toggle.click();
+    assert.equal(detailRow.style.display, 'none');
+    assert.equal(toggle.textContent, 'दिखाएँ');
+
+    // Verify [रखरखाव साँचा जोड़ें] error formatting never returns undefined or [object Object]
+    const tagLink = Array.from(tables[0].querySelectorAll('a')).find((a) => a.textContent.includes('रखरखाव साँचा जोड़ें'));
+    assert.ok(tagLink);
+    tagLink.click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(notifications.length, 1);
+    assert.ok(notifications[0].msg.includes('संपादन टकराव'));
+    assert.ok(!notifications[0].msg.includes('undefined'));
+    assert.ok(!notifications[0].msg.includes('[object Object]'));
+});
+
+test('Tier 5: onPageChecker preserves heading across prose <ol> and injects separate tables for multiple ol.references inside one .reflist', async () => {
+    const dom = new JSDOM(`<!DOCTYPE html><html><body>
+        <div class="mw-parser-output">
+            <div class="mw-heading mw-heading2"><h2 id="सन्दर्भ">सन्दर्भ</h2></div>
+            <ol class="prose-list"><li>सामान्य सूची</li></ol>
+            <div class="reflist">
+                <ol class="references">
+                    <li id="a1"><span class="reference-text"><a href="https://alpha.example.org/1">Alpha</a></span></li>
+                    <li id="a2"><span class="reference-text"><a href="https://alpha.example.org/1">Alpha</a></span></li>
+                </ol>
+                <ol class="references">
+                    <li id="b1"><span class="reference-text"><a href="https://beta.example.org/2">Beta</a></span></li>
+                    <li id="b2"><span class="reference-text"><a href="https://beta.example.org/2">Beta</a></span></li>
+                </ol>
+            </div>
+        </div>
+    </body></html>`);
+
+    const doc = dom.window.document;
+    const sections = findReferenceSections(doc);
+    assert.equal(sections.length, 2);
+    assert.equal(sections[0].headingEl.id, 'सन्दर्भ');
+
+    await initOnPageDuplicateChecker(doc, {
+        config: { get: (k) => (k === 'wgCategories' ? [] : (k === 'wgPageName' ? 'Test_Page' : null)) },
+        util: { addCSS() {}, getUrl: (t) => '/wiki/' + t },
+        Api: function () { return {}; }
+    });
+
+    const tables = doc.querySelectorAll('.duplicate-references-table');
+    assert.equal(tables.length, 2);
+    assert.match(tables[0].textContent, /alpha\.example\.org/);
+    assert.match(tables[1].textContent, /beta\.example\.org/);
+    assert.ok(tables[0].nextElementSibling.matches('ol.references'));
+    assert.ok(tables[1].nextElementSibling.matches('ol.references'));
+});
+
+test('Tier 5: re-running initOnPageDuplicateChecker twice on shared .reflist is idempotent (1 table per ol.references)', async () => {
+    const dom = new JSDOM(`<!DOCTYPE html><html><body>
+        <div class="mw-parser-output">
+            <div class="mw-heading mw-heading2"><h2 id="सन्दर्भ">सन्दर्भ</h2></div>
+            <div class="reflist">
+                <ol class="references">
+                    <li id="s1_1"><span class="reference-text"><a href="https://shared1.example.org/a">Shared 1</a></span></li>
+                    <li id="s1_2"><span class="reference-text"><a href="https://shared1.example.org/a">Shared 1</a></span></li>
+                </ol>
+                <ol class="references">
+                    <li id="s2_1"><span class="reference-text"><a href="https://shared2.example.org/b">Shared 2</a></span></li>
+                    <li id="s2_2"><span class="reference-text"><a href="https://shared2.example.org/b">Shared 2</a></span></li>
+                </ol>
+            </div>
+        </div>
+    </body></html>`);
+
+    const doc = dom.window.document;
+    const mockMw = {
+        config: { get: (k) => (k === 'wgCategories' ? [] : (k === 'wgPageName' ? 'Idempotent_Test' : null)) },
+        util: { addCSS() {}, getUrl: (t) => '/wiki/' + t },
+        Api: function () { return {}; }
+    };
+
+    await initOnPageDuplicateChecker(doc, mockMw);
+    let tables = doc.querySelectorAll('.duplicate-references-table');
+    assert.equal(tables.length, 2);
+
+    await initOnPageDuplicateChecker(doc, mockMw);
+    tables = doc.querySelectorAll('.duplicate-references-table');
+    assert.equal(tables.length, 2);
+    assert.ok(tables[0].nextElementSibling.matches('ol.references'));
+    assert.ok(tables[1].nextElementSibling.matches('ol.references'));
+    assert.match(tables[0].textContent, /shared1\.example\.org\/a/);
+    assert.match(tables[1].textContent, /shared2\.example\.org\/b/);
+});
+

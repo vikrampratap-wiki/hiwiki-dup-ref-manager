@@ -1,0 +1,147 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const { calculateSimilarityPct } = require('../../../src/core/similarity');
+const {
+    extractBalancedParamValue,
+    extractPageMentionsUnicode,
+    extractDifferentiatingParams,
+    isShorthandBackRef,
+    areIntentionallyDifferentCitations
+} = require('../../../src/core/differentiation');
+
+test('calculateSimilarityPct matches exact Levenshtein ratio and supports length-diff early exit', () => {
+    assert.equal(calculateSimilarityPct('abc', 'abc'), 100);
+    assert.equal(calculateSimilarityPct('', 'abc'), 0);
+    assert.equal(calculateSimilarityPct('kitten', 'sitting'), 57);
+
+    // Early exit when length diff makes threshold impossible
+    const early = calculateSimilarityPct('a'.repeat(100), 'a'.repeat(20), 80);
+    assert.ok(early < 80);
+});
+
+test('extractBalancedParamValue extracts nested {{...}}, [[...|...]], and <!-- | --> completely', () => {
+    const cite = '{{cite book|author=X|quote={{lang|en|Hello | world}} [[Page|Link]] <!-- |ignored -->!|pages={{rp|12}}|title=Book}}';
+    assert.deepEqual(
+        extractBalancedParamValue(cite, ['quote']),
+        ['{{lang|en|Hello | world}} [[Page|Link]] <!-- |ignored -->!']
+    );
+    assert.deepEqual(extractBalancedParamValue(cite, ['pages']), ['{{rp|12}}']);
+});
+
+test('extractPageMentionsUnicode detects Hindi/Devanagari pages and ignores S&P 500', () => {
+    assert.deepEqual(extractPageMentionsUnicode('Author, पृ. १२'), ['पृ. १२']);
+    assert.deepEqual(extractPageMentionsUnicode('लेखक, पृष्ठ ४५–४८, अध्याय २'), ['पृष्ठ ४५–४८']);
+    assert.deepEqual(extractPageMentionsUnicode('Smith (2020), pp. 12-15'), ['pp. 12-15']);
+    assert.deepEqual(extractPageMentionsUnicode('S&P 500 falls 2% in U.P. 2024'), []);
+});
+
+test('extractDifferentiatingParams distinguishes nested quotes and Devanagari pages', () => {
+    const a = '{{cite web|url=https://ex.com|quote={{lang|en|Quote A}}|pages={{rp|10}}}}';
+    const b = '{{cite web|url=https://ex.com|quote={{lang|en|Quote B}}|pages={{rp|20}}}}';
+    assert.notEqual(extractDifferentiatingParams(a), extractDifferentiatingParams(b));
+
+    const hiA = 'पुस्तक, पृ. १२, https://ex.com';
+    const hiB = 'पुस्तक, पृ. १५, https://ex.com';
+    assert.notEqual(extractDifferentiatingParams(hiA), extractDifferentiatingParams(hiB));
+});
+
+test('isShorthandBackRef detects English and Hindi shorthand references with page numbers', () => {
+    assert.equal(isShorthandBackRef('Ibid.'), true);
+    assert.equal(isShorthandBackRef('Ibid., p. 5'), true);
+    assert.equal(isShorthandBackRef('वही'), true);
+    assert.equal(isShorthandBackRef('वही, पृ. ५'), true);
+    assert.equal(isShorthandBackRef('op. cit., pp. 10-12'), true);
+    assert.equal(isShorthandBackRef('तदेव, पृष्ठ १२'), true);
+    assert.equal(isShorthandBackRef('पूर्वोक्त'), true);
+    assert.equal(isShorthandBackRef('उपर्युक्त, पृ. ७'), true);
+    assert.equal(isShorthandBackRef('{{cite web|url=https://example.com|title=Ibid}}'), false);
+    assert.equal(isShorthandBackRef('Ibid Journal of Science and History in India'), false);
+});
+
+test('areIntentionallyDifferentCitations checks quotes, Devanagari pages, video timestamps, and ignores apostrophes', () => {
+    assert.equal(
+        areIntentionallyDifferentCitations('https://example.com', [
+            { text: 'पुस्तक नाम, पृ. १२' },
+            { text: 'पुस्तक नाम, पृ. १५' }
+        ]),
+        true
+    );
+    assert.equal(
+        areIntentionallyDifferentCitations('https://youtube.com/watch?v=1', [
+            { text: 'Video clip 01:15' },
+            { text: 'Video clip 03:40' }
+        ]),
+        true
+    );
+    assert.equal(
+        areIntentionallyDifferentCitations('https://example.com', [
+            { text: 'Book', quotes: ['Quote one'] },
+            { text: 'Book', quotes: ['Quote two'] }
+        ]),
+        true
+    );
+    // Apostrophes like India's / UK's must NOT be treated as different quoted titles
+    assert.equal(
+        areIntentionallyDifferentCitations('https://example.com', [
+            { text: "India's economy grows, UK's trade report" },
+            { text: "India's economy grows, UK's trade summary" }
+        ]),
+        false
+    );
+});
+
+test('Tier 5: isShorthandBackRef avoids ReDoS and handles parenthesized locators', () => {
+    const evil = 'a ' + '1, '.repeat(24) + 'x';
+    const t0 = performance.now();
+    assert.equal(isShorthandBackRef(evil), false);
+    assert.ok(performance.now() - t0 < 50);
+
+    const evilWithPrefix = 'Ibid. ' + '1, '.repeat(20) + 'x';
+    const t1 = performance.now();
+    assert.equal(isShorthandBackRef(evilWithPrefix), false);
+    assert.ok(performance.now() - t1 < 50);
+
+    assert.equal(isShorthandBackRef('Ibid. (p. 9)'), true);
+    assert.equal(isShorthandBackRef('वही (पृ. ५)'), true);
+    assert.equal(isShorthandBackRef('Ibid. p'), false);
+});
+
+test('Tier 5: extractBalancedParamValue preserves <nowiki>a|b</nowiki> and extractDifferentiatingParams ignores HTML comments', () => {
+    const cite = '{{cite web|url=https://ex.com/nw|quote=<nowiki>a|b</nowiki>|pages=10}}';
+    assert.deepEqual(extractBalancedParamValue(cite, ['quote']), ['<nowiki>a|b</nowiki>']);
+    assert.deepEqual(extractBalancedParamValue(cite, ['pages']), ['10']);
+
+    const diffA = extractDifferentiatingParams('{{cite web|url=https://example.com/c|title=Article}} <!-- पृ. १२ -->');
+    const diffB = extractDifferentiatingParams('{{cite web|url=https://example.com/c|title=Article}}');
+    assert.equal(diffA, diffB);
+
+    const vidComment = extractDifferentiatingParams('{{cite web|url=https://example.com/x}} <!-- https://youtube.com/watch?v=1 01:23 -->');
+    assert.equal(vidComment, '');
+});
+
+test('Tier 5: calculateSimilarityPct prunes dissimilar same-length strings quickly without false negatives', () => {
+    const sA = 'A'.repeat(20) + 'BCDEFGHIJKLMNOPQRSTUVWXYZ'.repeat(22);
+    const sB = 'A'.repeat(20) + 'ZYXWVUTSRQPONMLKJIHGFEDCBA'.slice(0, 25).repeat(22);
+    const simNoHint = calculateSimilarityPct(sA, sB, 0);
+    const simWithHint = calculateSimilarityPct(sA, sB, 85);
+    assert.ok(simNoHint < 85);
+    assert.ok(simWithHint < 85);
+});
+
+test('Tier 5: extractBalancedParamValue and extractDifferentiatingParams ignore depth-0 pipes before templates', () => {
+    const inputA = '[https://portal.example.org/item News | Archive] {{cite web|url=https://example.com/story|pages=10}}';
+    const inputB = '[https://portal.example.org/item News | Archive] {{cite web|url=https://example.com/story|pages=20}}';
+    assert.deepEqual(extractBalancedParamValue(inputA, ['pages']), ['10']);
+    assert.deepEqual(extractBalancedParamValue(inputB, ['pages']), ['20']);
+    assert.notEqual(extractDifferentiatingParams(inputA), extractDifferentiatingParams(inputB));
+
+    const nestedInput = '{{lang|en|Note}} | {{cite web|quote={{cite web|url=https://inner.example/a}}|url=https://outer.example/b|pages=5}}';
+    assert.deepEqual(extractBalancedParamValue(nestedInput, ['pages']), ['5']);
+    assert.deepEqual(extractBalancedParamValue(nestedInput, ['quote']), ['{{cite web|url=https://inner.example/a}}']);
+
+    const tableInput = '{| class="wikitable" | cell |} {{cite web|url=https://example.com/tbl|pages=3}}';
+    assert.deepEqual(extractBalancedParamValue(tableInput, ['pages']), ['3']);
+});
