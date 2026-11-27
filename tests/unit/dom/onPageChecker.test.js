@@ -405,3 +405,101 @@ test('v6.2: onPageChecker quick-fix modal .drm-quickfix-rp-chk toggles {{rp}} co
     assert.ok(savedCalls[0].params.text.includes('{{rp|54–74}}'));
 });
 
+test('v6.3: onPageChecker quick-fix modal switches between Wikitext Diff and Visual Diff + Full Preview', async () => {
+    const dom = new JSDOM(`<!DOCTYPE html><html><body>
+        <div class="mw-parser-output">
+            <div class="mw-heading mw-heading2"><h2 id="सन्दर्भ">सन्दर्भ</h2></div>
+            <div class="reflist">
+                <ol class="references">
+                    <li id="v1"><span class="reference-text"><a href="https://vis.example.org/p">VisRef</a></span></li>
+                    <li id="v2"><span class="reference-text"><a href="https://vis.example.org/p">VisRef</a></span></li>
+                </ol>
+            </div>
+        </div>
+    </body></html>`);
+
+    const doc = dom.window.document;
+    const parseCalls = [];
+    const pageWikitext = 'प्रथम वाक्य<ref>{{cite web|url=https://vis.example.org/p|title=VisRef}}</ref> द्वितीय वाक्य<ref>{{cite web|url=https://vis.example.org/p|title=VisRef}}</ref>\n== सन्दर्भ ==\n{{सन्दर्भसूची}}';
+
+    const mockMw = {
+        loader: { load() {} },
+        config: {
+            get(k) {
+                if (k === 'wgPageName') return 'Visual_Modal_Test';
+                if (k === 'wgCategories') return [];
+                return null;
+            }
+        },
+        util: {
+            addCSS() {},
+            getUrl(t, params) { return '/wiki/' + t + (params ? '?' + new URLSearchParams(params).toString() : ''); }
+        },
+        notify() {},
+        Api: function () {
+            return {
+                get() {
+                    return Promise.resolve({
+                        query: {
+                            pages: [{
+                                title: 'Visual Modal Test',
+                                revisions: [{
+                                    revid: 901,
+                                    timestamp: '2026-11-27T03:00:00Z',
+                                    slots: { main: { content: pageWikitext } }
+                                }]
+                            }]
+                        }
+                    });
+                },
+                post(params) {
+                    if (params.action === 'compare') {
+                        return Promise.resolve({ compare: { body: '<tr><td class="diff-addedline">wikitext diff row</td></tr>' } });
+                    }
+                    if (params.action === 'parse') {
+                        parseCalls.push(params.text);
+                        const isNew = String(params.text || '').includes('name=');
+                        const html = isNew
+                            ? '<p>प्रथम वाक्य<sup class="reference">[1]</sup> द्वितीय वाक्य<sup class="reference">[1]</sup></p><ol class="references"><li><span class="mw-cite-backlink"><a>↑</a> <a>^</a></span> <span class="reference-text">VisRef</span></li></ol>'
+                            : '<p>प्रथम वाक्य<sup class="reference">[1]</sup> द्वितीय वाक्य<sup class="reference">[2]</sup></p><ol class="references"><li><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text">VisRef</span></li><li><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text">VisRef</span></li></ol>';
+                        return Promise.resolve({ parse: { text: html } });
+                    }
+                    return Promise.resolve({});
+                },
+                postWithToken() {
+                    return Promise.resolve({ edit: { result: 'Success' } });
+                }
+            };
+        }
+    };
+
+    await initOnPageDuplicateChecker(doc, mockMw);
+    doc.querySelector('.drm-onpage-quickfix-btn').click();
+    await new Promise((r) => setTimeout(r, 40));
+
+    const modal = doc.querySelector('.drm-quickfix-overlay');
+    assert.ok(modal.querySelector('.drm-quickfix-diff').innerHTML.includes('wikitext diff row'));
+
+    // Switch to Visual Diff & Preview tab
+    const visTab = modal.querySelector('.drm-quickfix-tab-visual');
+    assert.ok(visTab);
+    visTab.click();
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(parseCalls.length, 2);
+    const vDiff = modal.querySelector('.drm-vdiff-container');
+    assert.ok(vDiff);
+    assert.match(vDiff.textContent, /सन्दर्भ क्रमांक:\s*2\s*→\s*1/);
+    assert.ok(modal.querySelector('.drm-vdiff-ref-removed'));
+
+    // Toggle full preview subtab
+    modal.querySelector('.drm-vdiff-subtab-btn[data-vview="full"]').click();
+    assert.equal(modal.querySelector('.drm-vdiff-diff-pane').style.display, 'none');
+    assert.equal(modal.querySelector('.drm-vdiff-full-pane').style.display, '');
+
+    // Switch back to Wikitext Diff tab
+    modal.querySelector('.drm-quickfix-tab-wikitext').click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(modal.querySelector('.drm-quickfix-diff').innerHTML.includes('wikitext diff row'));
+});
+

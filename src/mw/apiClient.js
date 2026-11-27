@@ -309,6 +309,50 @@ function createMwApiClient(mwEnv, userAgent) {
         return '';
     }
 
+    async function parseWikitextToHtml(title, wikitext, options) {
+        const opts = options || {};
+        let res;
+        if (opts.oldid) {
+            res = await get({
+                action: 'parse',
+                oldid: opts.oldid,
+                prop: 'text',
+                disablelimitreport: 1,
+                disableeditsection: 1,
+                formatversion: 2
+            });
+        } else {
+            res = await post({
+                action: 'parse',
+                title: title || 'सैंडबॉक्स_परीक्षण',
+                text: String(wikitext || ''),
+                contentmodel: 'wikitext',
+                prop: 'text',
+                pst: 1,
+                preview: 1,
+                disablelimitreport: 1,
+                disableeditsection: 1,
+                formatversion: 2
+            });
+        }
+        const parsed = res && res.parse && res.parse.text;
+        if (typeof parsed === 'string') return parsed;
+        if (parsed && typeof parsed['*'] === 'string') return parsed['*'];
+        return '';
+    }
+
+    async function parseVisualComparison(title, origWikitext, newWikitext, revid) {
+        const oldPromise = origWikitext
+            ? parseWikitextToHtml(title, origWikitext)
+            : (revid ? parseWikitextToHtml(title, '', { oldid: revid }) : Promise.resolve(''));
+        const newPromise = parseWikitextToHtml(title, newWikitext);
+        const pair = await Promise.all([oldPromise, newPromise]);
+        return {
+            oldHtml: pair[0],
+            newHtml: pair[1]
+        };
+    }
+
     async function tagPageWithDuplicateTemplate(pageTitle, duplicateInfo) {
         const data = await get({
             action: 'query',
@@ -381,6 +425,8 @@ function createMwApiClient(mwEnv, userAgent) {
         fetchPagesWikitextAndCats: fetchPagesWikitextAndCats,
         parsePageHtmlAndCats: parsePageHtmlAndCats,
         compareWikitext: compareWikitext,
+        parseWikitextToHtml: parseWikitextToHtml,
+        parseVisualComparison: parseVisualComparison,
         tagPageWithDuplicateTemplate: tagPageWithDuplicateTemplate,
         saveFixedWikitextToPage: saveFixedWikitextToPage
     };

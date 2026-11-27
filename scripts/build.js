@@ -18,6 +18,7 @@ const MODULE_ORDER = [
     'src/core/templateOps.js',
     'src/core/wikitextFixer.js',
     'src/mw/apiClient.js',
+    'src/dom/visualPreview.js',
     'src/dom/domScanner.js',
     'src/dom/onPageChecker.js',
     'src/ui/worklist.js',

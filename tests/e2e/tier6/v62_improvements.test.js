@@ -19,6 +19,11 @@ const {
     consolidateDuplicateRefsInWikitext
 } = require('../../../src/core/wikitextFixer');
 const { extractDuplicatesFromDOM } = require('../../../src/dom/domScanner');
+const {
+    ensurePreviewRefList,
+    buildVisualDiffAndPreviewHtml,
+    wireVisualSubtabs
+} = require('../../../src/dom/visualPreview');
 const { initUnifiedDupRefUI } = require('../../../src/ui/specialPageUI');
 
 function createTestJQuery(doc) {
@@ -133,7 +138,7 @@ function createTestJQuery(doc) {
                 if (!els[0]) return wrap([]);
                 const pv = els[0].previousElementSibling;
                 if (!pv || (sel && !(pv.matches && pv.matches(sel)))) return wrap([]);
-                return wrap([]);
+                return wrap([pv]);
             },
             after(content) {
                 if (!els[0] || !els[0].parentNode) return api;
@@ -585,4 +590,150 @@ test('v6.2 rp-hardening: composite multi-source refs, prose notes/quotes, target
     assert.ok(rGroupRes.newWikitext.includes('{{r|group=web|"keep"|p=25}}'));
     assert.ok(rGroupRes.newWikitext.includes('{{r|group=web|1=keep}}'));
     assert.equal(rGroupRes.collapsedRepeatCount, 0);
+});
+
+test('v6.3 visualPreview + UI: ensures preview reflist, sanitizes HTML, and supports Visual Diff + Visual Preview in Review & Sandbox modes', async () => {
+    // 1. Unit checks for visualPreview helpers & XSS sanitization
+    assert.ok(ensurePreviewRefList('अ<ref>A</ref> ब<ref>A</ref>').includes('{{सन्दर्भसूची}}'));
+    assert.equal(ensurePreviewRefList('अ<ref>A</ref>\n<references />'), 'अ<ref>A</ref>\n<references />');
+
+    const utilDom = new JSDOM('<!DOCTYPE html><html><body><div id="host"></div></body></html>');
+    const utilDoc = utilDom.window.document;
+    const oldMockHtml = '<p>वाक्य १<sup class="reference">[1]</sup> और <sup class="reference">[2]</sup></p><ol class="references"><li>Book A</li><li>Book A</li></ol>';
+    const newMockHtml = '<p>वाक्य १<sup class="reference">[1]</sup><span class="reference"><sup>:47–49</sup></span> और <sup class="reference">[1]</sup><span class="reference"><sup>:54–74</sup></span><script>window.pwn=1</script><a href="javascript:alert(1)" onclick="alert(2)"></a></p><ol class="references"><li><span class="mw-cite-backlink"><a>↑</a> <a>^</a></span> Book</li></ol>';
+    const visHtml = buildVisualDiffAndPreviewHtml(utilDoc, oldMockHtml, newMockHtml, { templateRemoved: true });
+    const host = utilDoc.getElementById('host');
+    host.innerHTML = visHtml;
+    wireVisualSubtabs(host);
+
+    assert.ok(!host.innerHTML.includes('<script'));
+    assert.ok(!host.innerHTML.includes('onclick='));
+    assert.ok(!host.innerHTML.includes('javascript:'));
+    assert.ok(host.querySelector('.drm-vdiff-cell-old'));
+    assert.ok(host.querySelector('.drm-vdiff-cell-new'));
+    assert.ok(host.querySelector('.drm-vdiff-ref-removed'));
+    assert.ok(host.querySelector('.drm-vdiff-ref-merged'));
+    assert.match(host.textContent, /रखरखाव साँचा हटाया गया/);
+
+    host.querySelector('.drm-vdiff-subtab-btn[data-vview="full"]').click();
+    assert.equal(host.querySelector('.drm-vdiff-diff-pane').style.display, 'none');
+    assert.equal(host.querySelector('.drm-vdiff-full-pane').style.display, '');
+
+    // 2. Full UI E2E: Review Mode Visual button + Wikitext/Visual diff tabs + cluster uncheck cache invalidation + Sandbox Visual button
+    const dom = new JSDOM('<!DOCTYPE html><html><body><h1 id="firstHeading"></h1><div id="mw-content-text"></div></body></html>', {
+        url: 'https://hi.wikipedia.org/wiki/Special:BlankPage/DupRef'
+    });
+    const doc = dom.window.document;
+    const $j = createTestJQuery(doc);
+
+    const parseLog = [];
+    const compareLog = [];
+    const apiMock = {
+        get(params) {
+            if (params.action === 'query') {
+                return Promise.resolve({
+                    query: {
+                        pages: [{
+                            title: 'VisualReviewPage',
+                            revisions: [{
+                                revid: 505,
+                                timestamp: '2026-11-27T04:00:00Z',
+                                slots: {
+                                    main: {
+                                        content: 'पृष्ठ १<ref>{{cite web|url=https://a.example/1|title=One}}</ref> और <ref>{{cite web|url=https://a.example/1|title=One}}</ref>\nपृष्ठ २<ref>{{cite web|url=https://b.example/2|title=Two}}</ref> और <ref>{{cite web|url=https://b.example/2|title=Two}}</ref>'
+                                    }
+                                }
+                            }]
+                        }]
+                    }
+                });
+            }
+            return Promise.resolve({});
+        },
+        post(params) {
+            if (params.action === 'compare') {
+                compareLog.push(params);
+                return Promise.resolve({ compare: { body: '<tr><td>wikitext compare chunk</td></tr>' } });
+            }
+            if (params.action === 'parse') {
+                parseLog.push({ title: params.title, text: params.text });
+                const isConsolidated = String(params.text || '').includes('name=');
+                const body = isConsolidated
+                    ? '<p>क<sup class="reference">[1]</sup></p><ol class="references"><li><span class="mw-cite-backlink"><a>↑</a> <a>^</a></span> Cite</li></ol>'
+                    : '<p>क<sup class="reference">[1]</sup> और <sup class="reference">[2]</sup></p><ol class="references"><li>Cite</li><li>Cite</li></ol>';
+                return Promise.resolve({ parse: { text: body } });
+            }
+            return Promise.resolve({});
+        },
+        postWithToken() {
+            return Promise.resolve({ edit: { result: 'Success' } });
+        }
+    };
+
+    const mwMock = {
+        config: { get: (k) => (k === 'wgUserName' ? 'Vikram_Test' : null) },
+        util: {
+            addCSS() {},
+            getUrl(t, p) { return '/wiki/' + encodeURIComponent(t) + (p ? '?' + new URLSearchParams(p).toString() : ''); },
+            getParamValue() { return null; }
+        },
+        html: { escape: (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') },
+        loader: { load() {} },
+        notify() {},
+        Api: function () { return apiMock; }
+    };
+
+    initUnifiedDupRefUI('fix', { window: dom.window, document: doc, mw: mwMock, jQuery: $j });
+    $j('#drm-input-a').val('VisualReviewPage');
+    $j('#drm-fix-start-btn').trigger('click');
+    await flushAsync();
+
+    // Clicking row Visual button directly opens drawer in visual mode
+    $j('.drm-visual-preview-btn').trigger('click');
+    await flushAsync();
+    assert.equal(doc.querySelectorAll('tr.drm-diff-row').length, 1);
+    assert.equal(doc.querySelector('tr.drm-diff-row').getAttribute('data-diff-mode'), 'visual');
+    assert.ok(doc.querySelector('.drm-vdiff-container'));
+    assert.equal(parseLog.length, 2);
+
+    // Switch inside drawer to Wikitext Diff tab
+    $j('.drm-diff-tab-wt').trigger('click');
+    await flushAsync();
+    assert.equal(doc.querySelector('tr.drm-diff-row').getAttribute('data-diff-mode'), 'wikitext');
+    assert.equal(compareLog.length, 1);
+    assert.ok(doc.querySelector('.drm-diff-scroll').innerHTML.includes('wikitext compare chunk'));
+
+    // Switch back to Visual Diff tab -> uses cachedVisualDiffHtml without extra parse calls
+    $j('.drm-diff-tab-vis').trigger('click');
+    await flushAsync();
+    assert.equal(parseLog.length, 2);
+    assert.ok(doc.querySelector('.drm-vdiff-container'));
+
+    // Unchecking a cluster clears visual cache & closes drawer, next Visual click re-parses
+    const chks = doc.querySelectorAll('.drm-cluster-chk');
+    chks[1].checked = false;
+    chks[1].dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    assert.equal(doc.querySelectorAll('tr.drm-diff-row').length, 0);
+
+    $j('.drm-visual-preview-btn').trigger('click');
+    await flushAsync();
+    assert.equal(parseLog.length, 4);
+
+    // Sandbox Tab: Wikitext + Visual Preview button runs consolidation, auto-appends {{सन्दर्भसूची}} only for preview parse, and renders visual preview
+    $j('#drm-tab-sandbox').trigger('click');
+    $j('#drm-sandbox-input').val('परीक्षण<ref>{{cite book|title=पुस्तक|isbn=9788100000010|pages=47}}</ref> और <ref>{{cite book|title=पुस्तक|isbn=9788100000010|pages=54}}</ref>');
+    $j('#drm-sandbox-use-rp').prop('checked', true);
+    $j('#drm-sandbox-visual-btn').trigger('click');
+    await flushAsync();
+
+    assert.ok($j('#drm-sandbox-output').val().includes('{{rp|47}}'));
+    assert.ok($j('#drm-sandbox-output').val().includes('{{rp|54}}'));
+    // Actual output box must NOT contain injected preview reflist header
+    assert.ok(!$j('#drm-sandbox-output').val().includes('पूर्वावलोकन सन्दर्भ सूची'));
+    // Preview API calls DID include temporary {{सन्दर्भसूची}} so footnotes render
+    assert.equal(parseLog.length, 6);
+    assert.ok(parseLog[4].text.includes('{{सन्दर्भसूची}}'));
+    assert.ok(parseLog[5].text.includes('{{सन्दर्भसूची}}'));
+    assert.equal(doc.getElementById('drm-sandbox-visual-wrap').style.display, '');
+    assert.ok(doc.getElementById('drm-sandbox-visual-content').querySelector('.drm-vdiff-container'));
 });

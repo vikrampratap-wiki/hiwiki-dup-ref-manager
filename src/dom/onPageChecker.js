@@ -4,6 +4,7 @@
 const { OPEN_LINK, CLOSE_LINK, DRM_USER_AGENT } = require('../core/constants');
 const { consolidateDuplicateRefsInWikitext, buildFixEditSummary } = require('../core/wikitextFixer');
 const { extractRefListsFromDoc, extractDuplicatesFromDOM } = require('./domScanner');
+const { buildVisualDiffAndPreviewHtml, wireVisualSubtabs, VISUAL_PREVIEW_CSS } = require('./visualPreview');
 const { formatMwApiError, createMwApiClient } = require('../mw/apiClient');
 // @bundle-ignore-end
 
@@ -156,10 +157,63 @@ function _openInPlaceQuickFixModal(targetDoc, env, client, pageName, pageTitleCl
     let currentRealTitle = targetTitle;
     let loadedWikitext = '';
     let loadedRev = null;
+    let activeViewMode = 'wikitext';
+    let cachedWikitextDiff = undefined;
+    let cachedVisualHtml = undefined;
+
+    async function _loadAndRenderActiveView(diffWrap, wtBtn, visBtn) {
+        if (!currentAnalysis || !currentAnalysis.changed) return;
+        wtBtn.classList.toggle('drm-diff-tab-active', activeViewMode === 'wikitext');
+        visBtn.classList.toggle('drm-diff-tab-active', activeViewMode === 'visual');
+
+        if (activeViewMode === 'wikitext') {
+            if (cachedWikitextDiff === undefined) {
+                diffWrap.textContent = 'विकिटेक्स्ट अंतर लोड हो रहा है...';
+                try {
+                    cachedWikitextDiff = await client.compareWikitext(currentRealTitle, currentAnalysis.newWikitext, currentAnalysis.revid);
+                } catch (cmpErr) {
+                    cachedWikitextDiff = '';
+                }
+            }
+            if (cachedWikitextDiff) {
+                diffWrap.innerHTML = '<table class="diff diff-contentalign-left"><colgroup><col class="diff-marker" /><col class="diff-content" /><col class="diff-marker" /><col class="diff-content" /></colgroup><tbody>' + cachedWikitextDiff + '</tbody></table>';
+            } else {
+                const pre = targetDoc.createElement('pre');
+                pre.style.whiteSpace = 'pre-wrap';
+                pre.style.fontSize = '12px';
+                pre.textContent = 'एकीकृत सन्दर्भ: ' + currentAnalysis.mergedCount + (currentAnalysis.templateRemoved ? ' | रखरखाव साँचा हटाया गया' : '');
+                diffWrap.innerHTML = '';
+                diffWrap.appendChild(pre);
+            }
+            return;
+        }
+
+        if (cachedVisualHtml === undefined) {
+            diffWrap.textContent = 'यथादृश्य (Visual) अंतर व पूर्वावलोकन रेंडर हो रहा है...';
+            try {
+                const pair = await client.parseVisualComparison(
+                    currentRealTitle,
+                    loadedWikitext,
+                    currentAnalysis.newWikitext,
+                    currentAnalysis.revid
+                );
+                cachedVisualHtml = buildVisualDiffAndPreviewHtml(targetDoc, pair.oldHtml, pair.newHtml, {
+                    templateRemoved: currentAnalysis.templateRemoved
+                });
+            } catch (visErr) {
+                diffWrap.textContent = 'यथादृश्य पूर्वावलोकन लोड करने में त्रुटि: ' + formatMwApiError(visErr);
+                return;
+            }
+        }
+        diffWrap.innerHTML = cachedVisualHtml;
+        wireVisualSubtabs(diffWrap);
+    }
 
     async function renderModalAnalysis(useRpFlag) {
         if (!loadedRev) return;
         saveBtn.disabled = true;
+        cachedWikitextDiff = undefined;
+        cachedVisualHtml = undefined;
         body.textContent = 'विकिटेक्स्ट विश्लेषण एवं अंतर लोड हो रहा है...';
 
         const analysis = consolidateDuplicateRefsInWikitext(loadedWikitext, 'url_and_sim', 0, 'if_clean', {
@@ -176,16 +230,16 @@ function _openInPlaceQuickFixModal(targetDoc, env, client, pageName, pageTitleCl
             return;
         }
 
-        let diffHtml = '';
-        try {
-            diffHtml = await client.compareWikitext(currentRealTitle, analysis.newWikitext, analysis.revid);
-        } catch (cmpErr) {
-            diffHtml = '';
-        }
-
         body.innerHTML = '';
+        const topBar = targetDoc.createElement('div');
+        topBar.style.display = 'flex';
+        topBar.style.justifyContent = 'space-between';
+        topBar.style.alignItems = 'center';
+        topBar.style.flexWrap = 'wrap';
+        topBar.style.gap = '6px';
+        topBar.style.marginBottom = '8px';
+
         const sumDiv = targetDoc.createElement('div');
-        sumDiv.style.marginBottom = '8px';
         sumDiv.style.fontSize = '12px';
         const sumStrong = targetDoc.createElement('strong');
         sumStrong.textContent = 'संपादन सारांश: ';
@@ -193,20 +247,38 @@ function _openInPlaceQuickFixModal(targetDoc, env, client, pageName, pageTitleCl
         sumCode.textContent = buildFixEditSummary(analysis);
         sumDiv.appendChild(sumStrong);
         sumDiv.appendChild(sumCode);
-        body.appendChild(sumDiv);
+
+        const modeTabs = targetDoc.createElement('div');
+        modeTabs.className = 'drm-diff-mode-tabs';
+        const wtBtn = targetDoc.createElement('button');
+        wtBtn.type = 'button';
+        wtBtn.className = 'mw-ui-button drm-diff-tab-btn drm-quickfix-tab-wikitext';
+        wtBtn.textContent = 'विकिटेक्स्ट अंतर';
+        const visBtn = targetDoc.createElement('button');
+        visBtn.type = 'button';
+        visBtn.className = 'mw-ui-button drm-diff-tab-btn drm-quickfix-tab-visual';
+        visBtn.textContent = 'यथादृश्य अंतर एवं पूर्वावलोकन';
+        modeTabs.appendChild(wtBtn);
+        modeTabs.appendChild(visBtn);
+
+        topBar.appendChild(sumDiv);
+        topBar.appendChild(modeTabs);
+        body.appendChild(topBar);
 
         const diffWrap = targetDoc.createElement('div');
         diffWrap.className = 'drm-quickfix-diff';
-        if (diffHtml) {
-            diffWrap.innerHTML = '<table class="diff diff-contentalign-left"><colgroup><col class="diff-marker" /><col class="diff-content" /><col class="diff-marker" /><col class="diff-content" /></colgroup><tbody>' + diffHtml + '</tbody></table>';
-        } else {
-            const pre = targetDoc.createElement('pre');
-            pre.style.whiteSpace = 'pre-wrap';
-            pre.style.fontSize = '12px';
-            pre.textContent = 'एकीकृत सन्दर्भ: ' + analysis.mergedCount + (analysis.templateRemoved ? ' | रखरखाव साँचा हटाया गया' : '');
-            diffWrap.appendChild(pre);
-        }
         body.appendChild(diffWrap);
+
+        wtBtn.addEventListener('click', function () {
+            activeViewMode = 'wikitext';
+            _loadAndRenderActiveView(diffWrap, wtBtn, visBtn);
+        });
+        visBtn.addEventListener('click', function () {
+            activeViewMode = 'visual';
+            _loadAndRenderActiveView(diffWrap, wtBtn, visBtn);
+        });
+
+        await _loadAndRenderActiveView(diffWrap, wtBtn, visBtn);
         saveBtn.disabled = false;
     }
 
@@ -448,7 +520,8 @@ async function initOnPageDuplicateChecker(doc, mwEnv, apiClient) {
             '.drm-quickfix-body { padding:12px 14px; overflow:auto; flex:1; }' +
             '.drm-quickfix-diff { max-height:55vh; overflow:auto; border:1px solid #c8ccd1; padding:6px; background:#fff; }' +
             '.drm-quickfix-diff table.diff { width:100%; font-size:12px; table-layout:fixed; word-wrap:break-word; }' +
-            '.drm-quickfix-footer { padding:10px 14px; background:#f8f9fa; border-top:1px solid #c8ccd1; display:flex; justify-content:flex-end; gap:8px; }'
+            '.drm-quickfix-footer { padding:10px 14px; background:#f8f9fa; border-top:1px solid #c8ccd1; display:flex; justify-content:flex-end; gap:8px; }' +
+            VISUAL_PREVIEW_CSS
         );
     }
 

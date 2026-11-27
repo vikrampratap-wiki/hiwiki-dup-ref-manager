@@ -12,6 +12,12 @@ const {
     buildFixShortNote
 } = require('../core/wikitextFixer');
 const { extractDuplicatesFromDOM } = require('../dom/domScanner');
+const {
+    ensurePreviewRefList,
+    buildVisualDiffAndPreviewHtml,
+    wireVisualSubtabs,
+    VISUAL_PREVIEW_CSS
+} = require('../dom/visualPreview');
 const { formatMwApiError, createMwApiClient } = require('../mw/apiClient');
 const { cleanWorklistLines, parseBoxALines } = require('./worklist');
 const { createSpecialPageState } = require('./specialPageState');
@@ -101,7 +107,8 @@ function initUnifiedDupRefUI(initialMode, env) {
             '.drm-diff-cell { background:#f8f9fa !important; padding:10px !important; }' +
             '.drm-diff-header { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px; padding-bottom:6px; border-bottom:1px solid #c8ccd1; font-size:12px; }' +
             '.drm-diff-scroll { max-height:400px; overflow:auto; background:#fff; border:1px solid #c8ccd1; padding:6px; border-radius:3px; }' +
-            '.drm-diff-scroll table.diff { width:100%; margin:0; font-size:12px; table-layout:fixed; word-wrap:break-word; }'
+            '.drm-diff-scroll table.diff { width:100%; margin:0; font-size:12px; table-layout:fixed; word-wrap:break-word; }' +
+            VISUAL_PREVIEW_CSS
         );
     }
 
@@ -308,8 +315,16 @@ function initUnifiedDupRefUI(initialMode, env) {
         '<div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">' +
         '<button id="drm-sandbox-run-btn" type="button" class="mw-ui-button mw-ui-progressive" style="padding:6px 16px; cursor:pointer; font-weight:bold;">सैंडबॉक्स परीक्षण चलाएँ</button>' +
         '<button id="drm-sandbox-copy-btn" type="button" class="mw-ui-button" style="padding:6px 12px; cursor:pointer;" disabled>परिणाम कॉपी करें</button>' +
+        '<button id="drm-sandbox-visual-btn" type="button" class="mw-ui-button" style="padding:6px 12px; cursor:pointer; background:#eaf3ff; border-color:#3366cc; color:#3366cc;">विकिटेक्स्ट + यथादृश्य पूर्वावलोकन देखें</button>' +
         '<label style="cursor:pointer; font-size:12px;"><input type="checkbox" id="drm-sandbox-use-rp" /> <code>{{rp}}</code> साँचा मोड</label>' +
         '<span id="drm-sandbox-stats" style="font-size:12px; color:#54595d;"></span>' +
+        '</div>' +
+        '<div id="drm-sandbox-visual-wrap" style="display:none; margin-top:10px; border:1px solid #a2a9b1; border-radius:4px; background:#fff; padding:10px;">' +
+        '<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; padding-bottom:6px; border-bottom:1px solid #c8ccd1;">' +
+        '<strong>सैंडबॉक्स यथादृश्य अंतर एवं पूर्वावलोकन (Visual Diff &amp; Preview)</strong>' +
+        '<button type="button" id="drm-sandbox-visual-close-btn" class="mw-ui-button" style="padding:2px 8px; font-size:11px; cursor:pointer;">बंद करें</button>' +
+        '</div>' +
+        '<div id="drm-sandbox-visual-content" style="max-height:460px; overflow:auto;"></div>' +
         '</div>' +
         '</div>' +
 
@@ -896,12 +911,12 @@ function initUnifiedDupRefUI(initialMode, env) {
         if (!isInitializing) saveDraftToSession();
     });
 
-    $j('#drm-sandbox-run-btn').on('click', function () {
+    function _executeSandboxRun() {
         const inputText = $j('#drm-sandbox-input').val() || '';
         if (!inputText.trim()) {
             notify('कृपया परीक्षण के लिए विकिटेक्स्ट दर्ज करें।', { type: 'warn' });
             $j('#drm-sandbox-input').focus();
-            return;
+            return null;
         }
         const matchRule = $j('#drm-match-rule').val() || 'url_and_sim';
         let minSimPct = parseInt($j('#drm-min-sim').val(), 10);
@@ -921,6 +936,43 @@ function initUnifiedDupRefUI(initialMode, env) {
         } else {
             $j('#drm-sandbox-stats').html('<span style="color:#54595d;">कोई द्विरुक्त सन्दर्भ परिवर्तन नहीं मिला।</span>');
         }
+        return { inputText: inputText, res: res };
+    }
+
+    $j('#drm-sandbox-run-btn').on('click', function () {
+        $j('#drm-sandbox-visual-wrap').hide();
+        _executeSandboxRun();
+    });
+
+    $j('#drm-sandbox-visual-btn').on('click', async function () {
+        const runData = _executeSandboxRun();
+        if (!runData) return;
+
+        const $btn = $j(this);
+        const $wrap = $j('#drm-sandbox-visual-wrap');
+        const $content = $j('#drm-sandbox-visual-content');
+        $btn.prop('disabled', true).text('पूर्वावलोकन लोड हो रहा है...');
+        $wrap.show();
+        $content.html('<div style="padding:10px; color:#54595d;">विकिपिडिया पार्सर से यथादृश्य पूर्वावलोकन तैयार किया जा रहा है...</div>');
+
+        try {
+            const oldPreviewWt = ensurePreviewRefList(runData.inputText);
+            const newPreviewWt = ensurePreviewRefList(runData.res.newWikitext);
+            const pair = await client.parseVisualComparison('सैंडबॉक्स_परीक्षण', oldPreviewWt, newPreviewWt);
+            const visHtml = buildVisualDiffAndPreviewHtml(doc, pair.oldHtml, pair.newHtml, {
+                templateRemoved: runData.res.templateRemoved
+            });
+            $content.html(visHtml);
+            wireVisualSubtabs(doc.getElementById('drm-sandbox-visual-content'));
+        } catch (err) {
+            $content.html('<div style="padding:10px; color:#d33;">यथादृश्य पूर्वावलोकन लोड करने में त्रुटि: ' + esc(formatMwApiError(err)) + '</div>');
+        } finally {
+            $btn.prop('disabled', false).text('विकिटेक्स्ट + यथादृश्य पूर्वावलोकन देखें');
+        }
+    });
+
+    $j('#drm-sandbox-visual-close-btn').on('click', function () {
+        $j('#drm-sandbox-visual-wrap').hide();
     });
 
     $j('#drm-sandbox-copy-btn').on('click', function () {
@@ -1060,9 +1112,10 @@ function initUnifiedDupRefUI(initialMode, env) {
             ? buildDoneCell(pageTitle, 'संशोधन सहेजा गया')
             : '<div style="display:flex; flex-direction:column; gap:4px; align-items:center;">' +
               '<button type="button" class="mw-ui-button mw-ui-progressive drm-single-save-btn"' + (canSave ? '' : ' disabled') + ' style="padding:4px 10px; font-size:12px; cursor:pointer; width:100%;">संशोधन सहेजें</button>' +
-              '<div style="display:flex; gap:4px; width:100%; justify-content:center;">' +
-              '<button type="button" class="mw-ui-button drm-diff-preview-btn" style="padding:2px 8px; font-size:11px; cursor:pointer; flex:1;">अंतर देखें</button>' +
-              '<button type="button" class="mw-ui-button drm-remove-row-btn" style="padding:2px 8px; font-size:11px; cursor:pointer;">हटाएँ</button>' +
+              '<div style="display:flex; gap:4px; width:100%; justify-content:center; flex-wrap:wrap;">' +
+              '<button type="button" class="mw-ui-button drm-diff-preview-btn" style="padding:2px 7px; font-size:11px; cursor:pointer; flex:1;">अंतर देखें</button>' +
+              '<button type="button" class="mw-ui-button drm-visual-preview-btn" style="padding:2px 7px; font-size:11px; cursor:pointer; background:#eaf3ff; border-color:#3366cc; color:#3366cc;">यथादृश्य</button>' +
+              '<button type="button" class="mw-ui-button drm-remove-row-btn" style="padding:2px 7px; font-size:11px; cursor:pointer;">हटाएँ</button>' +
               '</div>' +
               '</div>';
 
@@ -1100,6 +1153,7 @@ function initUnifiedDupRefUI(initialMode, env) {
         updated.useRp = stored.useRp;
 
         delete updated.cachedDiffHtml;
+        delete updated.cachedVisualDiffHtml;
         removeDiffRowFor($row);
         $row.find('.drm-diff-preview-btn').text('अंतर देखें');
 
@@ -1125,56 +1179,147 @@ function initUnifiedDupRefUI(initialMode, env) {
         updateControlsState();
     });
 
-    $j('#drm-results-tbody').on('click', '.drm-diff-preview-btn', async function () {
-        const $btn = $j(this);
-        const $row = $btn.closest('tr.drm-result-row');
+    async function _renderRowDiffContent($diffRow, title, stored, mode) {
+        const $scroll = $diffRow.find('.drm-diff-scroll');
+        $diffRow.attr('data-diff-mode', mode);
+        $diffRow.find('.drm-diff-tab-wt').removeClass('drm-diff-tab-active');
+        $diffRow.find('.drm-diff-tab-vis').removeClass('drm-diff-tab-active');
+        if (mode === 'visual') {
+            $diffRow.find('.drm-diff-tab-vis').addClass('drm-diff-tab-active');
+        } else {
+            $diffRow.find('.drm-diff-tab-wt').addClass('drm-diff-tab-active');
+        }
+
+        if (mode === 'wikitext') {
+            let diffBodyHtml = stored.cachedDiffHtml;
+            if (diffBodyHtml === undefined) {
+                $scroll.html('<div style="padding:10px; color:#54595d;">विकिटेक्स्ट अंतर लोड हो रहा है...</div>');
+                diffBodyHtml = await client.compareWikitext(title, stored.newWikitext, stored.revid);
+                stored.cachedDiffHtml = diffBodyHtml;
+            }
+            const diffTable = diffBodyHtml
+                ? '<table class="diff diff-contentalign-left" data-mw="interface"><colgroup><col class="diff-marker" /><col class="diff-content" /><col class="diff-marker" /><col class="diff-content" /></colgroup><tbody>' + diffBodyHtml + '</tbody></table>'
+                : '<div style="padding:10px; color:#54595d; text-align:center;">वर्तमान पृष्ठ से कोई अंतर नहीं मिला।</div>';
+            $scroll.html(diffTable);
+            return;
+        }
+
+        let visDiffHtml = stored.cachedVisualDiffHtml;
+        if (visDiffHtml === undefined) {
+            $scroll.html('<div style="padding:10px; color:#54595d;">यथादृश्य (Visual) अंतर एवं पूर्वावलोकन लोड हो रहा है...</div>');
+            const pair = await client.parseVisualComparison(title, stored.origWikitext, stored.newWikitext, stored.revid);
+            visDiffHtml = buildVisualDiffAndPreviewHtml(doc, pair.oldHtml, pair.newHtml, {
+                templateRemoved: stored.templateRemoved
+            });
+            stored.cachedVisualDiffHtml = visDiffHtml;
+        }
+        $scroll.html(visDiffHtml);
+        if ($scroll[0]) {
+            wireVisualSubtabs($scroll[0]);
+        }
+    }
+
+    async function _handleRowPreviewTrigger($row, targetMode, isVisualBtn) {
         const title = $row.attr('data-title');
         const stored = state.getFixResult(title);
         if (!stored) return;
 
+        const $diffBtn = $row.find('.drm-diff-preview-btn');
+        const $visBtn = $row.find('.drm-visual-preview-btn');
         const $existingDiff = $row.next('tr.drm-diff-row');
+
         if ($existingDiff.length) {
-            if ($existingDiff.is(':visible')) {
+            const curMode = $existingDiff.attr('data-diff-mode') || 'wikitext';
+            if ($existingDiff.is(':visible') && (!targetMode || curMode === targetMode)) {
                 $existingDiff.hide();
-                $btn.text('अंतर देखें');
-            } else {
-                $existingDiff.show();
-                $btn.text('अंतर छिपाएँ');
+                $diffBtn.text('अंतर देखें');
+                return;
+            }
+            $existingDiff.show();
+            $diffBtn.text('अंतर छिपाएँ');
+            const nextMode = targetMode || curMode;
+            if (nextMode !== curMode) {
+                try {
+                    await _renderRowDiffContent($existingDiff, title, stored, nextMode);
+                } catch (err) {
+                    notify('अंतर लोड करने में त्रुटि (' + title + '): ' + formatMwApiError(err), { type: 'error' });
+                }
             }
             return;
         }
 
-        $btn.prop('disabled', true).text('लोड हो रहा है...');
+        const mode = targetMode || 'wikitext';
+        $diffBtn.prop('disabled', true);
+        $visBtn.prop('disabled', true);
+        if (isVisualBtn) {
+            $visBtn.text('लोड...');
+        } else {
+            $diffBtn.text('लोड हो रहा है...');
+        }
+
         try {
-            let diffBodyHtml = stored.cachedDiffHtml;
-            if (diffBodyHtml === undefined) {
-                diffBodyHtml = await client.compareWikitext(title, stored.newWikitext, stored.revid);
-                stored.cachedDiffHtml = diffBodyHtml;
-            }
-
             const summaryText = buildFixEditSummary(stored);
-            const diffTable = diffBodyHtml
-                ? '<table class="diff diff-contentalign-left" data-mw="interface"><colgroup><col class="diff-marker" /><col class="diff-content" /><col class="diff-marker" /><col class="diff-content" /></colgroup><tbody>' + diffBodyHtml + '</tbody></table>'
-                : '<div style="padding:10px; color:#54595d; text-align:center;">वर्तमान पृष्ठ से कोई अंतर नहीं मिला।</div>';
-
             const $diffRow = $j('<tr>')
                 .addClass('drm-diff-row')
+                .attr('data-diff-mode', mode)
                 .append(
                     $j('<td colspan="4" class="drm-diff-cell">').html(
                         '<div class="drm-diff-header">' +
-                        '<span><strong>विकिटेक्स्ट अंतर पूर्वावलोकन:</strong> ' + esc(title) +
-                        ' | <span style="color:#54595d;">सारांश: <code>' + esc(summaryText) + '</code></span></span>' +
+                        '<span><strong>पूर्वावलोकन:</strong> ' + esc(title) +
+                        ' | <span style="color:#54595d;">सारांश: <code>' + esc(summaryText) + '</code></span>' +
+                        '<span class="drm-diff-mode-tabs">' +
+                        '<button type="button" class="mw-ui-button drm-diff-tab-btn drm-diff-tab-wt">विकिटेक्स्ट अंतर</button>' +
+                        '<button type="button" class="mw-ui-button drm-diff-tab-btn drm-diff-tab-vis">यथादृश्य अंतर एवं पूर्वावलोकन</button>' +
+                        '</span></span>' +
                         '<button type="button" class="mw-ui-button drm-close-diff-btn" style="padding:2px 8px; font-size:11px; cursor:pointer;">पूर्वावलोकन बंद करें</button>' +
                         '</div>' +
-                        '<div class="drm-diff-scroll">' + diffTable + '</div>'
+                        '<div class="drm-diff-scroll"></div>'
                     )
                 );
 
+            await _renderRowDiffContent($diffRow, title, stored, mode);
             $row.after($diffRow);
-            $btn.prop('disabled', false).text('अंतर छिपाएँ');
+            $diffBtn.prop('disabled', false).text('अंतर छिपाएँ');
+            $visBtn.prop('disabled', false).text('यथादृश्य');
         } catch (err) {
-            $btn.prop('disabled', false).text('अंतर देखें');
+            removeDiffRowFor($row);
+            $diffBtn.prop('disabled', false).text('अंतर देखें');
+            $visBtn.prop('disabled', false).text('यथादृश्य');
             notify('अंतर लोड करने में त्रुटि (' + title + '): ' + formatMwApiError(err), { type: 'error' });
+        }
+    }
+
+    $j('#drm-results-tbody').on('click', '.drm-diff-preview-btn', function () {
+        _handleRowPreviewTrigger($j(this).closest('tr.drm-result-row'), null, false);
+    });
+
+    $j('#drm-results-tbody').on('click', '.drm-visual-preview-btn', function () {
+        _handleRowPreviewTrigger($j(this).closest('tr.drm-result-row'), 'visual', true);
+    });
+
+    $j('#drm-results-tbody').on('click', '.drm-diff-tab-wt', async function () {
+        const $diffRow = $j(this).closest('tr.drm-diff-row');
+        const $row = $diffRow.prev('tr.drm-result-row');
+        const title = $row.attr('data-title');
+        const stored = state.getFixResult(title);
+        if (!stored) return;
+        try {
+            await _renderRowDiffContent($diffRow, title, stored, 'wikitext');
+        } catch (err) {
+            notify('विकिटेक्स्ट अंतर लोड करने में त्रुटि: ' + formatMwApiError(err), { type: 'error' });
+        }
+    });
+
+    $j('#drm-results-tbody').on('click', '.drm-diff-tab-vis', async function () {
+        const $diffRow = $j(this).closest('tr.drm-diff-row');
+        const $row = $diffRow.prev('tr.drm-result-row');
+        const title = $row.attr('data-title');
+        const stored = state.getFixResult(title);
+        if (!stored) return;
+        try {
+            await _renderRowDiffContent($diffRow, title, stored, 'visual');
+        } catch (err) {
+            notify('यथादृश्य अंतर लोड करने में त्रुटि: ' + formatMwApiError(err), { type: 'error' });
         }
     });
 

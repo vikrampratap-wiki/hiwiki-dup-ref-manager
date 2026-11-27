@@ -4128,6 +4128,50 @@ function createMwApiClient(mwEnv, userAgent) {
         return '';
     }
 
+    async function parseWikitextToHtml(title, wikitext, options) {
+        const opts = options || {};
+        let res;
+        if (opts.oldid) {
+            res = await get({
+                action: 'parse',
+                oldid: opts.oldid,
+                prop: 'text',
+                disablelimitreport: 1,
+                disableeditsection: 1,
+                formatversion: 2
+            });
+        } else {
+            res = await post({
+                action: 'parse',
+                title: title || 'सैंडबॉक्स_परीक्षण',
+                text: String(wikitext || ''),
+                contentmodel: 'wikitext',
+                prop: 'text',
+                pst: 1,
+                preview: 1,
+                disablelimitreport: 1,
+                disableeditsection: 1,
+                formatversion: 2
+            });
+        }
+        const parsed = res && res.parse && res.parse.text;
+        if (typeof parsed === 'string') return parsed;
+        if (parsed && typeof parsed['*'] === 'string') return parsed['*'];
+        return '';
+    }
+
+    async function parseVisualComparison(title, origWikitext, newWikitext, revid) {
+        const oldPromise = origWikitext
+            ? parseWikitextToHtml(title, origWikitext)
+            : (revid ? parseWikitextToHtml(title, '', { oldid: revid }) : Promise.resolve(''));
+        const newPromise = parseWikitextToHtml(title, newWikitext);
+        const pair = await Promise.all([oldPromise, newPromise]);
+        return {
+            oldHtml: pair[0],
+            newHtml: pair[1]
+        };
+    }
+
     async function tagPageWithDuplicateTemplate(pageTitle, duplicateInfo) {
         const data = await get({
             action: 'query',
@@ -4200,10 +4244,427 @@ function createMwApiClient(mwEnv, userAgent) {
         fetchPagesWikitextAndCats: fetchPagesWikitextAndCats,
         parsePageHtmlAndCats: parsePageHtmlAndCats,
         compareWikitext: compareWikitext,
+        parseWikitextToHtml: parseWikitextToHtml,
+        parseVisualComparison: parseVisualComparison,
         tagPageWithDuplicateTemplate: tagPageWithDuplicateTemplate,
         saveFixedWikitextToPage: saveFixedWikitextToPage
     };
 }
+
+// === Module: src/dom/visualPreview.js ===
+const _VP_REFLIST_PRESENT_RE = /<references\b|\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:reflist|सन्दर्भसूची|संदर्भसूची|टिप्पणीसूची|notelist)(?=[\s|}])/i;
+
+function ensurePreviewRefList(wikitext) {
+    const wt = String(wikitext || '');
+    if (!wt.trim()) return wt;
+    if (_VP_REFLIST_PRESENT_RE.test(wt)) {
+        return wt;
+    }
+    if (/<ref\b|\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:r|sfn|sfnp|sfnm|efn|refn)(?=[\s|}])/i.test(wt)) {
+        return wt + '\n\n== पूर्वावलोकन सन्दर्भ सूची ==\n{{सन्दर्भसूची}}';
+    }
+    return wt;
+}
+
+function _vpEscapeHtml(str) {
+    return String(str === undefined || str === null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+}
+
+function _vpSanitizeHtmlToFragment(doc, rawHtml) {
+    const tpl = doc.createElement('template');
+    tpl.innerHTML = String(rawHtml || '');
+    const root = doc.createElement('div');
+    root.className = 'drm-vdiff-parsed-root mw-parser-output';
+    root.appendChild(doc.importNode ? doc.importNode(tpl.content, true) : tpl.content.cloneNode(true));
+
+    // Strip executable or layout-hijacking elements and event attributes from parsed output
+    const dangerous = root.querySelectorAll('script, style, iframe, object, embed, link, meta, base, .mw-editsection');
+    for (let i = 0; i < dangerous.length; i++) {
+        const el = dangerous[i];
+        if (el.parentNode) el.parentNode.removeChild(el);
+    }
+
+    const allEls = root.querySelectorAll('*');
+    for (let i = 0; i < allEls.length; i++) {
+        const el = allEls[i];
+        const attrs = Array.from(el.attributes || []);
+        for (let a = 0; a < attrs.length; a++) {
+            const name = attrs[a].name.toLowerCase();
+            const val = String(attrs[a].value || '').trim();
+            if (name.indexOf('on') === 0) {
+                el.removeAttribute(attrs[a].name);
+            } else if ((name === 'href' || name === 'src' || name === 'xlink:href') && /^\s*(?:javascript|vbscript|data:text\/html):/i.test(val)) {
+                el.removeAttribute(attrs[a].name);
+            }
+        }
+        if (el.tagName && el.tagName.toLowerCase() === 'a') {
+            const href = el.getAttribute('href') || '';
+            if (href && href.charAt(0) !== '#') {
+                el.setAttribute('target', '_blank');
+                el.setAttribute('rel', 'noopener noreferrer');
+            }
+        }
+    }
+
+    return root;
+}
+
+function _vpGetBaseProseKey(blockEl) {
+    const clone = blockEl.cloneNode(true);
+    const refNodes = clone.querySelectorAll('sup.reference, span.reference, .mw-cite-backlink');
+    for (let i = 0; i < refNodes.length; i++) {
+        const n = refNodes[i];
+        if (n.parentNode) n.parentNode.removeChild(n);
+    }
+    return (clone.textContent || '').replace(/\s+/g, ' ').trim();
+}
+
+function _vpGetNormalizedTextWithRefs(el) {
+    return (el && el.textContent ? el.textContent : '').replace(/\s+/g, ' ').trim();
+}
+
+function _vpIsInsideRefListOrNav(el) {
+    if (!el || !el.closest) return false;
+    return Boolean(
+        el.closest('ol.references, .reflist, .mw-references-wrap, .navbox, .toc, .duplicate-references-table')
+    );
+}
+
+const _VP_BLOCK_SELECTOR = 'p, li, dd, dt, blockquote, h1, h2, h3, h4, h5, h6, td, th';
+
+function _vpExtractBodyBlocks(rootEl) {
+    const rawBlocks = Array.from(rootEl.querySelectorAll(_VP_BLOCK_SELECTOR));
+    const blocks = [];
+    for (let i = 0; i < rawBlocks.length; i++) {
+        const el = rawBlocks[i];
+        if (_vpIsInsideRefListOrNav(el)) continue;
+        // Skip outer container if a child block inside it handles finer granularity
+        if (el.querySelector && el.querySelector('p, li, dd, dt, blockquote, td, th')) continue;
+        const fullText = _vpGetNormalizedTextWithRefs(el);
+        if (!fullText) continue;
+        blocks.push({
+            tag: el.tagName ? el.tagName.toLowerCase() : 'p',
+            html: el.innerHTML,
+            textWithRefs: fullText,
+            baseProseKey: _vpGetBaseProseKey(el)
+        });
+    }
+    return blocks;
+}
+
+function _vpExtractRefListItems(rootEl) {
+    const lists = Array.from(rootEl.querySelectorAll('ol.references, .reflist > ol, .mw-references-wrap > ol'));
+    const items = [];
+    const seenLis = new Set();
+    let globalCounter = 0;
+    for (let l = 0; l < lists.length; l++) {
+        const ol = lists[l];
+        if (ol.closest && ol.closest('li')) continue;
+        const lis = Array.from(ol.children || []);
+        for (let i = 0; i < lis.length; i++) {
+            const li = lis[i];
+            if (!li.tagName || li.tagName.toLowerCase() !== 'li' || seenLis.has(li)) continue;
+            seenLis.add(li);
+            globalCounter++;
+            const refTextSpan = li.querySelector('.reference-text') || li;
+            const normText = _vpGetNormalizedTextWithRefs(refTextSpan);
+            const clone = refTextSpan.cloneNode(true);
+            const backlinks = clone.querySelectorAll('.mw-cite-backlink');
+            for (let b = 0; b < backlinks.length; b++) {
+                if (backlinks[b].parentNode) backlinks[b].parentNode.removeChild(backlinks[b]);
+            }
+            const cleanCiteText = _vpGetNormalizedTextWithRefs(clone);
+            const backlinkCount = li.querySelectorAll('.mw-cite-backlink a').length || (li.querySelector('.mw-cite-backlink') ? 1 : 0);
+            items.push({
+                num: globalCounter,
+                id: li.id || ('ref-' + globalCounter),
+                html: li.innerHTML,
+                cleanCiteText: cleanCiteText || normText,
+                backlinkCount: backlinkCount
+            });
+        }
+    }
+    return items;
+}
+
+function _vpHighlightRefMarkup(html) {
+    // Wrap inline Cite superscripts/rp spans visually inside diff snippets without corrupting HTML
+    return String(html || '').replace(
+        /(<sup\b[^>]*class="[^"]*\breference\b[^"]*"[^>]*>[\s\S]*?<\/sup>|<span\b[^>]*class="[^"]*\breference\b[^"]*"[^>]*>[\s\S]*?<\/span>)/gi,
+        '<mark class="drm-vdiff-ref-mark">$1</mark>'
+    );
+}
+
+function buildVisualDiffAndPreviewHtml(doc, oldHtml, newHtml, opts) {
+    const options = opts || {};
+    const oldRoot = _vpSanitizeHtmlToFragment(doc, oldHtml);
+    const newRoot = _vpSanitizeHtmlToFragment(doc, newHtml);
+
+    const oldBlocks = _vpExtractBodyBlocks(oldRoot);
+    const newBlocks = _vpExtractBodyBlocks(newRoot);
+
+    const oldRefs = _vpExtractRefListItems(oldRoot);
+    const newRefs = _vpExtractRefListItems(newRoot);
+
+    // Match body blocks by baseProseKey (cursor-aligned so repeated sentences don't cross-pair)
+    const changedBlocks = [];
+    const unmatchedOldByKey = new Map();
+    for (let i = 0; i < oldBlocks.length; i++) {
+        const k = oldBlocks[i].baseProseKey;
+        if (!k) continue;
+        if (!unmatchedOldByKey.has(k)) unmatchedOldByKey.set(k, []);
+        unmatchedOldByKey.get(k).push(oldBlocks[i]);
+    }
+
+    for (let j = 0; j < newBlocks.length; j++) {
+        const nb = newBlocks[j];
+        const queue = unmatchedOldByKey.get(nb.baseProseKey);
+        if (queue && queue.length > 0) {
+            const ob = queue.shift();
+            if (ob.textWithRefs !== nb.textWithRefs || ob.html !== nb.html) {
+                changedBlocks.push({
+                    kind: 'changed',
+                    oldHtml: _vpHighlightRefMarkup(ob.html),
+                    newHtml: _vpHighlightRefMarkup(nb.html),
+                    oldText: ob.textWithRefs,
+                    newText: nb.textWithRefs
+                });
+            }
+        }
+    }
+
+    // Track old vs new reference list counts (how many references were consolidated/removed)
+    const oldTextFreq = new Map();
+    const oldBacklinkMaxByText = new Map();
+    for (let r = 0; r < oldRefs.length; r++) {
+        const k = oldRefs[r].cleanCiteText;
+        oldTextFreq.set(k, (oldTextFreq.get(k) || 0) + 1);
+        const prevMax = oldBacklinkMaxByText.get(k) || 0;
+        if (oldRefs[r].backlinkCount > prevMax) {
+            oldBacklinkMaxByText.set(k, oldRefs[r].backlinkCount);
+        }
+    }
+    const newTextFreq = new Map();
+    for (let r = 0; r < newRefs.length; r++) {
+        const k = newRefs[r].cleanCiteText;
+        newTextFreq.set(k, (newTextFreq.get(k) || 0) + 1);
+    }
+
+    // Identify old refs whose frequency dropped in the updated reference list (merged duplicates)
+    const removedBracketSet = new Set();
+    const newConsumed = new Map();
+    const annotatedOldRefs = oldRefs.map(function (item) {
+        const used = newConsumed.get(item.cleanCiteText) || 0;
+        const avail = newTextFreq.get(item.cleanCiteText) || 0;
+        if (used < avail) {
+            newConsumed.set(item.cleanCiteText, used + 1);
+            return Object.assign({}, item, { status: 'kept' });
+        }
+        removedBracketSet.add('[' + item.num + ']');
+        return Object.assign({}, item, { status: 'removed' });
+    });
+
+    const oldConsumed = new Map();
+    const annotatedNewRefs = newRefs.map(function (item) {
+        const used = oldConsumed.get(item.cleanCiteText) || 0;
+        const origCount = oldTextFreq.get(item.cleanCiteText) || 0;
+        const oldMaxBacklinks = oldBacklinkMaxByText.get(item.cleanCiteText) || 0;
+        oldConsumed.set(item.cleanCiteText, used + 1);
+        const isMergedTarget = origCount > (newTextFreq.get(item.cleanCiteText) || 0) || item.backlinkCount > oldMaxBacklinks;
+        return Object.assign({}, item, {
+            status: origCount === 0 ? 'updated' : (isMergedTarget ? 'merged' : 'kept')
+        });
+    });
+
+    function isDirectBlockCitationChange(ob, nb) {
+        const rpRe = /class="[^"]*\breference\b[^"]*"/gi;
+        const obMarkCount = (ob.html.match(rpRe) || []).length;
+        const nbMarkCount = (nb.html.match(rpRe) || []).length;
+        if (obMarkCount !== nbMarkCount) return true;
+
+        const supRe = /href="#cite_note-([^"-]+)(?:-\d+)?"/gi;
+        const extractTargets = function (h) {
+            const arr = [];
+            let m;
+            supRe.lastIndex = 0;
+            while ((m = supRe.exec(h)) !== null) {
+                arr.push(/^\d+$/.test(m[1]) ? '' : m[1]);
+            }
+            return arr.join('|');
+        };
+        if (extractTargets(ob.html) !== extractTargets(nb.html)) return true;
+
+        let touchedRemoved = false;
+        removedBracketSet.forEach(function (bracket) {
+            if (ob.textWithRefs.indexOf(bracket) !== -1) {
+                touchedRemoved = true;
+            }
+        });
+        return touchedRemoved;
+    }
+
+    const directChangedBlocks = [];
+    const renumberChangedBlocks = [];
+    for (let c = 0; c < changedBlocks.length; c++) {
+        const blk = changedBlocks[c];
+        if (isDirectBlockCitationChange({ html: blk.oldHtml, textWithRefs: blk.oldText }, { html: blk.newHtml, textWithRefs: blk.newText })) {
+            directChangedBlocks.push(blk);
+        } else {
+            renumberChangedBlocks.push(blk);
+        }
+    }
+
+    const removedRefCount = Math.max(0, oldRefs.length - newRefs.length);
+    const tplNote = options.templateRemoved
+        ? ' | <span style="color:#14866d; font-weight:bold;">रखरखाव साँचा हटाया गया</span>'
+        : '';
+
+    const summaryBarHtml =
+        '<div class="drm-vdiff-stats">' +
+        '<span><strong>यथादृश्य सारांश:</strong> प्रत्यक्ष सन्दर्भ बदलाव: <b>' + directChangedBlocks.length + '</b>' +
+        (renumberChangedBlocks.length > 0 ? ' (+' + renumberChangedBlocks.length + ' क्रमांक-समायोजन)' : '') + ' | ' +
+        'सन्दर्भ क्रमांक: <b>' + oldRefs.length + '</b> → <b style="color:#14866d;">' + newRefs.length + '</b>' +
+        (removedRefCount > 0 ? ' (<b>' + removedRefCount + '</b> एकीकृत/समेकित)' : '') +
+        tplNote + '</span>' +
+        '<div class="drm-vdiff-subtabs">' +
+        '<button type="button" class="mw-ui-button drm-vdiff-subtab-btn drm-vdiff-subtab-active" data-vview="diff">यथादृश्य अंतर (Diff)</button>' +
+        '<button type="button" class="mw-ui-button drm-vdiff-subtab-btn" data-vview="full">पूर्ण यथादृश्य पूर्वावलोकन (Full Preview)</button>' +
+        '</div>' +
+        '</div>';
+
+    // Panel 1: Semantic Visual Diff (direct changed inline citation paragraphs + optional renumber details + reference list)
+    function renderBlockRows(list) {
+        let rows = '<table class="drm-vdiff-table"><thead><tr><th style="width:50%;">पहले (मूल दृश्य)</th><th style="width:50%;">अब (एकीकृत दृश्य)</th></tr></thead><tbody>';
+        for (let b = 0; b < list.length; b++) {
+            rows += '<tr>' +
+                '<td class="drm-vdiff-cell-old">' + list[b].oldHtml + '</td>' +
+                '<td class="drm-vdiff-cell-new">' + list[b].newHtml + '</td>' +
+                '</tr>';
+        }
+        return rows + '</tbody></table>';
+    }
+
+    let blocksDiffHtml = '';
+    if (directChangedBlocks.length > 0 || renumberChangedBlocks.length > 0) {
+        blocksDiffHtml = '<div class="drm-vdiff-section">' +
+            '<div class="drm-vdiff-sec-title">१. मुख्य पाठ में बदले गए सन्दर्भ व फुटनोट क्रमांक (' + directChangedBlocks.length + ' प्रत्यक्ष)</div>';
+        if (directChangedBlocks.length > 0) {
+            blocksDiffHtml += renderBlockRows(directChangedBlocks);
+        }
+        if (renumberChangedBlocks.length > 0) {
+            blocksDiffHtml += '<details style="padding:6px 10px; background:#f8f9fa; border-top:1px solid #eaecf0;">' +
+                '<summary style="cursor:pointer; font-size:12px; color:#54595d;">केवल फुटनोट क्रमांक खिसकने से अद्यतन अन्य ' + renumberChangedBlocks.length + ' अनुच्छेद देखें</summary>' +
+                '<div style="margin-top:6px;">' + renderBlockRows(renumberChangedBlocks) + '</div>' +
+                '</details>';
+        }
+        blocksDiffHtml += '</div>';
+    } else {
+        blocksDiffHtml = '<div class="drm-vdiff-empty-note">मुख्य पाठ के किसी रेंडर अनुच्छेद में दृश्य सन्दर्भ क्रमांक परिवर्तन नहीं मिला।</div>';
+    }
+
+    let refsDiffHtml = '';
+    if (oldRefs.length > 0 || newRefs.length > 0) {
+        refsDiffHtml = '<div class="drm-vdiff-section">' +
+            '<div class="drm-vdiff-sec-title">२. सन्दर्भ सूची अंतर (पहले: ' + oldRefs.length + ' बनाम अब: ' + newRefs.length + ')</div>' +
+            '<table class="drm-vdiff-table"><thead><tr><th style="width:50%;">मूल सन्दर्भ सूची</th><th style="width:50%;">नई एकीकृत सन्दर्भ सूची</th></tr></thead><tbody><tr>' +
+            '<td class="drm-vdiff-refcol"><ol class="drm-vdiff-reflist">';
+
+        for (let i = 0; i < annotatedOldRefs.length; i++) {
+            const it = annotatedOldRefs[i];
+            const cls = it.status === 'removed' ? 'drm-vdiff-ref-removed' : '';
+            const badge = it.status === 'removed' ? ' <span class="drm-vdiff-badge-del">[हटाया/एकीकृत]</span>' : '';
+            refsDiffHtml += '<li class="' + cls + '">' + it.html + badge + '</li>';
+        }
+        if (annotatedOldRefs.length === 0) {
+            refsDiffHtml += '<li style="list-style:none; color:#72777d;"><em>(कोई रेंडर सन्दर्भ नहीं)</em></li>';
+        }
+        refsDiffHtml += '</ol></td><td class="drm-vdiff-refcol"><ol class="drm-vdiff-reflist">';
+
+        for (let i = 0; i < annotatedNewRefs.length; i++) {
+            const it = annotatedNewRefs[i];
+            const cls = (it.status === 'updated' || it.status === 'merged') ? 'drm-vdiff-ref-merged' : '';
+            const badge = it.status === 'updated'
+                ? ' <span class="drm-vdiff-badge-ins">[अद्यतन]</span>'
+                : (it.status === 'merged' ? ' <span class="drm-vdiff-badge-ins">[एकीकृत]</span>' : '');
+            refsDiffHtml += '<li class="' + cls + '">' + it.html + badge + '</li>';
+        }
+        if (annotatedNewRefs.length === 0) {
+            refsDiffHtml += '<li style="list-style:none; color:#72777d;"><em>(कोई रेंडर सन्दर्भ नहीं)</em></li>';
+        }
+        refsDiffHtml += '</ol></td></tr></tbody></table></div>';
+    }
+
+    // Panel 2: Full side-by-side / toggled WYSIWYG preview of the updated parsed article
+    const fullPreviewHtml =
+        '<div class="drm-vdiff-full-pane" style="display:none;">' +
+        '<div class="drm-vdiff-full-banner">नए विकिटेक्स्ट का पूर्ण रेंडर (यथादृश्य) पूर्वावलोकन:</div>' +
+        '<div class="drm-vdiff-full-article">' + newRoot.innerHTML + '</div>' +
+        '</div>';
+
+    return '<div class="drm-vdiff-container">' +
+        summaryBarHtml +
+        '<div class="drm-vdiff-diff-pane">' + blocksDiffHtml + refsDiffHtml + '</div>' +
+        fullPreviewHtml +
+        '</div>';
+}
+
+function wireVisualSubtabs(containerEl) {
+    if (!containerEl || !containerEl.querySelector) return;
+    const diffPane = containerEl.querySelector('.drm-vdiff-diff-pane');
+    const fullPane = containerEl.querySelector('.drm-vdiff-full-pane');
+    const btns = containerEl.querySelectorAll('.drm-vdiff-subtab-btn');
+    if (!diffPane || !fullPane || !btns.length) return;
+
+    for (let i = 0; i < btns.length; i++) {
+        btns[i].addEventListener('click', function () {
+            const view = this.getAttribute('data-vview');
+            for (let k = 0; k < btns.length; k++) {
+                btns[k].classList.remove('drm-vdiff-subtab-active');
+            }
+            this.classList.add('drm-vdiff-subtab-active');
+            if (view === 'full') {
+                diffPane.style.display = 'none';
+                fullPane.style.display = '';
+            } else {
+                fullPane.style.display = 'none';
+                diffPane.style.display = '';
+            }
+        });
+    }
+}
+
+const VISUAL_PREVIEW_CSS =
+    '.drm-vdiff-container { font-family:inherit; font-size:13px; color:#202122; }' +
+    '.drm-vdiff-stats { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; padding:6px 10px; background:#f8f9fa; border:1px solid #c8ccd1; border-radius:3px; margin-bottom:8px; font-size:12px; }' +
+    '.drm-vdiff-subtabs { display:flex; gap:6px; }' +
+    '.drm-vdiff-subtab-btn { padding:3px 10px !important; font-size:11px !important; cursor:pointer; }' +
+    '.drm-vdiff-subtab-active { background:#3366cc !important; color:#fff !important; border-color:#3366cc !important; }' +
+    '.drm-vdiff-section { margin-bottom:10px; border:1px solid #c8ccd1; border-radius:3px; overflow:hidden; }' +
+    '.drm-vdiff-sec-title { background:#eaecf0; padding:5px 10px; font-weight:bold; font-size:12px; border-bottom:1px solid #c8ccd1; }' +
+    '.drm-vdiff-table { width:100%; border-collapse:collapse; table-layout:fixed; word-wrap:break-word; font-size:12.5px; }' +
+    '.drm-vdiff-table th { background:#f8f9fa; padding:5px 8px; border:1px solid #eaecf0; text-align:left; font-size:11.5px; }' +
+    '.drm-vdiff-table td { padding:7px 9px; border:1px solid #eaecf0; vertical-align:top; line-height:1.5; }' +
+    '.drm-vdiff-cell-old { background:#fff8f8; }' +
+    '.drm-vdiff-cell-new { background:#f6fff8; }' +
+    '.drm-vdiff-ref-mark { background:#fef6d8; padding:0 2px; border-radius:2px; font-weight:bold; }' +
+    '.drm-vdiff-reflist { margin:0; padding-left:22px; }' +
+    '.drm-vdiff-reflist li { margin-bottom:4px; padding:2px 4px; border-radius:2px; }' +
+    '.drm-vdiff-ref-removed { background:#ffeef0; color:#8b0000; text-decoration:line-through; }' +
+    '.drm-vdiff-ref-merged { background:#e6ffed; }' +
+    '.drm-vdiff-badge-del { font-size:11px; color:#b32424; font-weight:bold; text-decoration:none; display:inline-block; }' +
+    '.drm-vdiff-badge-ins { font-size:11px; color:#14866d; font-weight:bold; }' +
+    '.drm-vdiff-empty-note { padding:8px 10px; color:#54595d; background:#f8f9fa; border:1px solid #eaecf0; border-radius:3px; margin-bottom:8px; font-size:12px; }' +
+    '.drm-vdiff-full-pane { border:1px solid #c8ccd1; border-radius:3px; background:#fff; }' +
+    '.drm-vdiff-full-banner { padding:5px 10px; background:#eaf3ff; color:#202122; font-weight:bold; font-size:12px; border-bottom:1px solid #c8ccd1; }' +
+    '.drm-vdiff-full-article { padding:10px 14px; max-height:400px; overflow:auto; line-height:1.6; }' +
+    '.drm-diff-mode-tabs { display:inline-flex; gap:4px; margin-left:8px; }' +
+    '.drm-diff-tab-btn { padding:2px 9px !important; font-size:11px !important; cursor:pointer; }' +
+    '.drm-diff-tab-active { background:#3366cc !important; color:#fff !important; border-color:#3366cc !important; }';
 
 // === Module: src/dom/domScanner.js ===
 function _safeCssEscape(value) {
@@ -4816,10 +5277,63 @@ function _openInPlaceQuickFixModal(targetDoc, env, client, pageName, pageTitleCl
     let currentRealTitle = targetTitle;
     let loadedWikitext = '';
     let loadedRev = null;
+    let activeViewMode = 'wikitext';
+    let cachedWikitextDiff = undefined;
+    let cachedVisualHtml = undefined;
+
+    async function _loadAndRenderActiveView(diffWrap, wtBtn, visBtn) {
+        if (!currentAnalysis || !currentAnalysis.changed) return;
+        wtBtn.classList.toggle('drm-diff-tab-active', activeViewMode === 'wikitext');
+        visBtn.classList.toggle('drm-diff-tab-active', activeViewMode === 'visual');
+
+        if (activeViewMode === 'wikitext') {
+            if (cachedWikitextDiff === undefined) {
+                diffWrap.textContent = 'विकिटेक्स्ट अंतर लोड हो रहा है...';
+                try {
+                    cachedWikitextDiff = await client.compareWikitext(currentRealTitle, currentAnalysis.newWikitext, currentAnalysis.revid);
+                } catch (cmpErr) {
+                    cachedWikitextDiff = '';
+                }
+            }
+            if (cachedWikitextDiff) {
+                diffWrap.innerHTML = '<table class="diff diff-contentalign-left"><colgroup><col class="diff-marker" /><col class="diff-content" /><col class="diff-marker" /><col class="diff-content" /></colgroup><tbody>' + cachedWikitextDiff + '</tbody></table>';
+            } else {
+                const pre = targetDoc.createElement('pre');
+                pre.style.whiteSpace = 'pre-wrap';
+                pre.style.fontSize = '12px';
+                pre.textContent = 'एकीकृत सन्दर्भ: ' + currentAnalysis.mergedCount + (currentAnalysis.templateRemoved ? ' | रखरखाव साँचा हटाया गया' : '');
+                diffWrap.innerHTML = '';
+                diffWrap.appendChild(pre);
+            }
+            return;
+        }
+
+        if (cachedVisualHtml === undefined) {
+            diffWrap.textContent = 'यथादृश्य (Visual) अंतर व पूर्वावलोकन रेंडर हो रहा है...';
+            try {
+                const pair = await client.parseVisualComparison(
+                    currentRealTitle,
+                    loadedWikitext,
+                    currentAnalysis.newWikitext,
+                    currentAnalysis.revid
+                );
+                cachedVisualHtml = buildVisualDiffAndPreviewHtml(targetDoc, pair.oldHtml, pair.newHtml, {
+                    templateRemoved: currentAnalysis.templateRemoved
+                });
+            } catch (visErr) {
+                diffWrap.textContent = 'यथादृश्य पूर्वावलोकन लोड करने में त्रुटि: ' + formatMwApiError(visErr);
+                return;
+            }
+        }
+        diffWrap.innerHTML = cachedVisualHtml;
+        wireVisualSubtabs(diffWrap);
+    }
 
     async function renderModalAnalysis(useRpFlag) {
         if (!loadedRev) return;
         saveBtn.disabled = true;
+        cachedWikitextDiff = undefined;
+        cachedVisualHtml = undefined;
         body.textContent = 'विकिटेक्स्ट विश्लेषण एवं अंतर लोड हो रहा है...';
 
         const analysis = consolidateDuplicateRefsInWikitext(loadedWikitext, 'url_and_sim', 0, 'if_clean', {
@@ -4836,16 +5350,16 @@ function _openInPlaceQuickFixModal(targetDoc, env, client, pageName, pageTitleCl
             return;
         }
 
-        let diffHtml = '';
-        try {
-            diffHtml = await client.compareWikitext(currentRealTitle, analysis.newWikitext, analysis.revid);
-        } catch (cmpErr) {
-            diffHtml = '';
-        }
-
         body.innerHTML = '';
+        const topBar = targetDoc.createElement('div');
+        topBar.style.display = 'flex';
+        topBar.style.justifyContent = 'space-between';
+        topBar.style.alignItems = 'center';
+        topBar.style.flexWrap = 'wrap';
+        topBar.style.gap = '6px';
+        topBar.style.marginBottom = '8px';
+
         const sumDiv = targetDoc.createElement('div');
-        sumDiv.style.marginBottom = '8px';
         sumDiv.style.fontSize = '12px';
         const sumStrong = targetDoc.createElement('strong');
         sumStrong.textContent = 'संपादन सारांश: ';
@@ -4853,20 +5367,38 @@ function _openInPlaceQuickFixModal(targetDoc, env, client, pageName, pageTitleCl
         sumCode.textContent = buildFixEditSummary(analysis);
         sumDiv.appendChild(sumStrong);
         sumDiv.appendChild(sumCode);
-        body.appendChild(sumDiv);
+
+        const modeTabs = targetDoc.createElement('div');
+        modeTabs.className = 'drm-diff-mode-tabs';
+        const wtBtn = targetDoc.createElement('button');
+        wtBtn.type = 'button';
+        wtBtn.className = 'mw-ui-button drm-diff-tab-btn drm-quickfix-tab-wikitext';
+        wtBtn.textContent = 'विकिटेक्स्ट अंतर';
+        const visBtn = targetDoc.createElement('button');
+        visBtn.type = 'button';
+        visBtn.className = 'mw-ui-button drm-diff-tab-btn drm-quickfix-tab-visual';
+        visBtn.textContent = 'यथादृश्य अंतर एवं पूर्वावलोकन';
+        modeTabs.appendChild(wtBtn);
+        modeTabs.appendChild(visBtn);
+
+        topBar.appendChild(sumDiv);
+        topBar.appendChild(modeTabs);
+        body.appendChild(topBar);
 
         const diffWrap = targetDoc.createElement('div');
         diffWrap.className = 'drm-quickfix-diff';
-        if (diffHtml) {
-            diffWrap.innerHTML = '<table class="diff diff-contentalign-left"><colgroup><col class="diff-marker" /><col class="diff-content" /><col class="diff-marker" /><col class="diff-content" /></colgroup><tbody>' + diffHtml + '</tbody></table>';
-        } else {
-            const pre = targetDoc.createElement('pre');
-            pre.style.whiteSpace = 'pre-wrap';
-            pre.style.fontSize = '12px';
-            pre.textContent = 'एकीकृत सन्दर्भ: ' + analysis.mergedCount + (analysis.templateRemoved ? ' | रखरखाव साँचा हटाया गया' : '');
-            diffWrap.appendChild(pre);
-        }
         body.appendChild(diffWrap);
+
+        wtBtn.addEventListener('click', function () {
+            activeViewMode = 'wikitext';
+            _loadAndRenderActiveView(diffWrap, wtBtn, visBtn);
+        });
+        visBtn.addEventListener('click', function () {
+            activeViewMode = 'visual';
+            _loadAndRenderActiveView(diffWrap, wtBtn, visBtn);
+        });
+
+        await _loadAndRenderActiveView(diffWrap, wtBtn, visBtn);
         saveBtn.disabled = false;
     }
 
@@ -5108,7 +5640,8 @@ async function initOnPageDuplicateChecker(doc, mwEnv, apiClient) {
             '.drm-quickfix-body { padding:12px 14px; overflow:auto; flex:1; }' +
             '.drm-quickfix-diff { max-height:55vh; overflow:auto; border:1px solid #c8ccd1; padding:6px; background:#fff; }' +
             '.drm-quickfix-diff table.diff { width:100%; font-size:12px; table-layout:fixed; word-wrap:break-word; }' +
-            '.drm-quickfix-footer { padding:10px 14px; background:#f8f9fa; border-top:1px solid #c8ccd1; display:flex; justify-content:flex-end; gap:8px; }'
+            '.drm-quickfix-footer { padding:10px 14px; background:#f8f9fa; border-top:1px solid #c8ccd1; display:flex; justify-content:flex-end; gap:8px; }' +
+            VISUAL_PREVIEW_CSS
         );
     }
 
@@ -5515,7 +6048,8 @@ function initUnifiedDupRefUI(initialMode, env) {
             '.drm-diff-cell { background:#f8f9fa !important; padding:10px !important; }' +
             '.drm-diff-header { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px; padding-bottom:6px; border-bottom:1px solid #c8ccd1; font-size:12px; }' +
             '.drm-diff-scroll { max-height:400px; overflow:auto; background:#fff; border:1px solid #c8ccd1; padding:6px; border-radius:3px; }' +
-            '.drm-diff-scroll table.diff { width:100%; margin:0; font-size:12px; table-layout:fixed; word-wrap:break-word; }'
+            '.drm-diff-scroll table.diff { width:100%; margin:0; font-size:12px; table-layout:fixed; word-wrap:break-word; }' +
+            VISUAL_PREVIEW_CSS
         );
     }
 
@@ -5722,8 +6256,16 @@ function initUnifiedDupRefUI(initialMode, env) {
         '<div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">' +
         '<button id="drm-sandbox-run-btn" type="button" class="mw-ui-button mw-ui-progressive" style="padding:6px 16px; cursor:pointer; font-weight:bold;">सैंडबॉक्स परीक्षण चलाएँ</button>' +
         '<button id="drm-sandbox-copy-btn" type="button" class="mw-ui-button" style="padding:6px 12px; cursor:pointer;" disabled>परिणाम कॉपी करें</button>' +
+        '<button id="drm-sandbox-visual-btn" type="button" class="mw-ui-button" style="padding:6px 12px; cursor:pointer; background:#eaf3ff; border-color:#3366cc; color:#3366cc;">विकिटेक्स्ट + यथादृश्य पूर्वावलोकन देखें</button>' +
         '<label style="cursor:pointer; font-size:12px;"><input type="checkbox" id="drm-sandbox-use-rp" /> <code>{{rp}}</code> साँचा मोड</label>' +
         '<span id="drm-sandbox-stats" style="font-size:12px; color:#54595d;"></span>' +
+        '</div>' +
+        '<div id="drm-sandbox-visual-wrap" style="display:none; margin-top:10px; border:1px solid #a2a9b1; border-radius:4px; background:#fff; padding:10px;">' +
+        '<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; padding-bottom:6px; border-bottom:1px solid #c8ccd1;">' +
+        '<strong>सैंडबॉक्स यथादृश्य अंतर एवं पूर्वावलोकन (Visual Diff &amp; Preview)</strong>' +
+        '<button type="button" id="drm-sandbox-visual-close-btn" class="mw-ui-button" style="padding:2px 8px; font-size:11px; cursor:pointer;">बंद करें</button>' +
+        '</div>' +
+        '<div id="drm-sandbox-visual-content" style="max-height:460px; overflow:auto;"></div>' +
         '</div>' +
         '</div>' +
 
@@ -6310,12 +6852,12 @@ function initUnifiedDupRefUI(initialMode, env) {
         if (!isInitializing) saveDraftToSession();
     });
 
-    $j('#drm-sandbox-run-btn').on('click', function () {
+    function _executeSandboxRun() {
         const inputText = $j('#drm-sandbox-input').val() || '';
         if (!inputText.trim()) {
             notify('कृपया परीक्षण के लिए विकिटेक्स्ट दर्ज करें।', { type: 'warn' });
             $j('#drm-sandbox-input').focus();
-            return;
+            return null;
         }
         const matchRule = $j('#drm-match-rule').val() || 'url_and_sim';
         let minSimPct = parseInt($j('#drm-min-sim').val(), 10);
@@ -6335,6 +6877,43 @@ function initUnifiedDupRefUI(initialMode, env) {
         } else {
             $j('#drm-sandbox-stats').html('<span style="color:#54595d;">कोई द्विरुक्त सन्दर्भ परिवर्तन नहीं मिला।</span>');
         }
+        return { inputText: inputText, res: res };
+    }
+
+    $j('#drm-sandbox-run-btn').on('click', function () {
+        $j('#drm-sandbox-visual-wrap').hide();
+        _executeSandboxRun();
+    });
+
+    $j('#drm-sandbox-visual-btn').on('click', async function () {
+        const runData = _executeSandboxRun();
+        if (!runData) return;
+
+        const $btn = $j(this);
+        const $wrap = $j('#drm-sandbox-visual-wrap');
+        const $content = $j('#drm-sandbox-visual-content');
+        $btn.prop('disabled', true).text('पूर्वावलोकन लोड हो रहा है...');
+        $wrap.show();
+        $content.html('<div style="padding:10px; color:#54595d;">विकिपिडिया पार्सर से यथादृश्य पूर्वावलोकन तैयार किया जा रहा है...</div>');
+
+        try {
+            const oldPreviewWt = ensurePreviewRefList(runData.inputText);
+            const newPreviewWt = ensurePreviewRefList(runData.res.newWikitext);
+            const pair = await client.parseVisualComparison('सैंडबॉक्स_परीक्षण', oldPreviewWt, newPreviewWt);
+            const visHtml = buildVisualDiffAndPreviewHtml(doc, pair.oldHtml, pair.newHtml, {
+                templateRemoved: runData.res.templateRemoved
+            });
+            $content.html(visHtml);
+            wireVisualSubtabs(doc.getElementById('drm-sandbox-visual-content'));
+        } catch (err) {
+            $content.html('<div style="padding:10px; color:#d33;">यथादृश्य पूर्वावलोकन लोड करने में त्रुटि: ' + esc(formatMwApiError(err)) + '</div>');
+        } finally {
+            $btn.prop('disabled', false).text('विकिटेक्स्ट + यथादृश्य पूर्वावलोकन देखें');
+        }
+    });
+
+    $j('#drm-sandbox-visual-close-btn').on('click', function () {
+        $j('#drm-sandbox-visual-wrap').hide();
     });
 
     $j('#drm-sandbox-copy-btn').on('click', function () {
@@ -6474,9 +7053,10 @@ function initUnifiedDupRefUI(initialMode, env) {
             ? buildDoneCell(pageTitle, 'संशोधन सहेजा गया')
             : '<div style="display:flex; flex-direction:column; gap:4px; align-items:center;">' +
               '<button type="button" class="mw-ui-button mw-ui-progressive drm-single-save-btn"' + (canSave ? '' : ' disabled') + ' style="padding:4px 10px; font-size:12px; cursor:pointer; width:100%;">संशोधन सहेजें</button>' +
-              '<div style="display:flex; gap:4px; width:100%; justify-content:center;">' +
-              '<button type="button" class="mw-ui-button drm-diff-preview-btn" style="padding:2px 8px; font-size:11px; cursor:pointer; flex:1;">अंतर देखें</button>' +
-              '<button type="button" class="mw-ui-button drm-remove-row-btn" style="padding:2px 8px; font-size:11px; cursor:pointer;">हटाएँ</button>' +
+              '<div style="display:flex; gap:4px; width:100%; justify-content:center; flex-wrap:wrap;">' +
+              '<button type="button" class="mw-ui-button drm-diff-preview-btn" style="padding:2px 7px; font-size:11px; cursor:pointer; flex:1;">अंतर देखें</button>' +
+              '<button type="button" class="mw-ui-button drm-visual-preview-btn" style="padding:2px 7px; font-size:11px; cursor:pointer; background:#eaf3ff; border-color:#3366cc; color:#3366cc;">यथादृश्य</button>' +
+              '<button type="button" class="mw-ui-button drm-remove-row-btn" style="padding:2px 7px; font-size:11px; cursor:pointer;">हटाएँ</button>' +
               '</div>' +
               '</div>';
 
@@ -6514,6 +7094,7 @@ function initUnifiedDupRefUI(initialMode, env) {
         updated.useRp = stored.useRp;
 
         delete updated.cachedDiffHtml;
+        delete updated.cachedVisualDiffHtml;
         removeDiffRowFor($row);
         $row.find('.drm-diff-preview-btn').text('अंतर देखें');
 
@@ -6539,56 +7120,147 @@ function initUnifiedDupRefUI(initialMode, env) {
         updateControlsState();
     });
 
-    $j('#drm-results-tbody').on('click', '.drm-diff-preview-btn', async function () {
-        const $btn = $j(this);
-        const $row = $btn.closest('tr.drm-result-row');
+    async function _renderRowDiffContent($diffRow, title, stored, mode) {
+        const $scroll = $diffRow.find('.drm-diff-scroll');
+        $diffRow.attr('data-diff-mode', mode);
+        $diffRow.find('.drm-diff-tab-wt').removeClass('drm-diff-tab-active');
+        $diffRow.find('.drm-diff-tab-vis').removeClass('drm-diff-tab-active');
+        if (mode === 'visual') {
+            $diffRow.find('.drm-diff-tab-vis').addClass('drm-diff-tab-active');
+        } else {
+            $diffRow.find('.drm-diff-tab-wt').addClass('drm-diff-tab-active');
+        }
+
+        if (mode === 'wikitext') {
+            let diffBodyHtml = stored.cachedDiffHtml;
+            if (diffBodyHtml === undefined) {
+                $scroll.html('<div style="padding:10px; color:#54595d;">विकिटेक्स्ट अंतर लोड हो रहा है...</div>');
+                diffBodyHtml = await client.compareWikitext(title, stored.newWikitext, stored.revid);
+                stored.cachedDiffHtml = diffBodyHtml;
+            }
+            const diffTable = diffBodyHtml
+                ? '<table class="diff diff-contentalign-left" data-mw="interface"><colgroup><col class="diff-marker" /><col class="diff-content" /><col class="diff-marker" /><col class="diff-content" /></colgroup><tbody>' + diffBodyHtml + '</tbody></table>'
+                : '<div style="padding:10px; color:#54595d; text-align:center;">वर्तमान पृष्ठ से कोई अंतर नहीं मिला।</div>';
+            $scroll.html(diffTable);
+            return;
+        }
+
+        let visDiffHtml = stored.cachedVisualDiffHtml;
+        if (visDiffHtml === undefined) {
+            $scroll.html('<div style="padding:10px; color:#54595d;">यथादृश्य (Visual) अंतर एवं पूर्वावलोकन लोड हो रहा है...</div>');
+            const pair = await client.parseVisualComparison(title, stored.origWikitext, stored.newWikitext, stored.revid);
+            visDiffHtml = buildVisualDiffAndPreviewHtml(doc, pair.oldHtml, pair.newHtml, {
+                templateRemoved: stored.templateRemoved
+            });
+            stored.cachedVisualDiffHtml = visDiffHtml;
+        }
+        $scroll.html(visDiffHtml);
+        if ($scroll[0]) {
+            wireVisualSubtabs($scroll[0]);
+        }
+    }
+
+    async function _handleRowPreviewTrigger($row, targetMode, isVisualBtn) {
         const title = $row.attr('data-title');
         const stored = state.getFixResult(title);
         if (!stored) return;
 
+        const $diffBtn = $row.find('.drm-diff-preview-btn');
+        const $visBtn = $row.find('.drm-visual-preview-btn');
         const $existingDiff = $row.next('tr.drm-diff-row');
+
         if ($existingDiff.length) {
-            if ($existingDiff.is(':visible')) {
+            const curMode = $existingDiff.attr('data-diff-mode') || 'wikitext';
+            if ($existingDiff.is(':visible') && (!targetMode || curMode === targetMode)) {
                 $existingDiff.hide();
-                $btn.text('अंतर देखें');
-            } else {
-                $existingDiff.show();
-                $btn.text('अंतर छिपाएँ');
+                $diffBtn.text('अंतर देखें');
+                return;
+            }
+            $existingDiff.show();
+            $diffBtn.text('अंतर छिपाएँ');
+            const nextMode = targetMode || curMode;
+            if (nextMode !== curMode) {
+                try {
+                    await _renderRowDiffContent($existingDiff, title, stored, nextMode);
+                } catch (err) {
+                    notify('अंतर लोड करने में त्रुटि (' + title + '): ' + formatMwApiError(err), { type: 'error' });
+                }
             }
             return;
         }
 
-        $btn.prop('disabled', true).text('लोड हो रहा है...');
+        const mode = targetMode || 'wikitext';
+        $diffBtn.prop('disabled', true);
+        $visBtn.prop('disabled', true);
+        if (isVisualBtn) {
+            $visBtn.text('लोड...');
+        } else {
+            $diffBtn.text('लोड हो रहा है...');
+        }
+
         try {
-            let diffBodyHtml = stored.cachedDiffHtml;
-            if (diffBodyHtml === undefined) {
-                diffBodyHtml = await client.compareWikitext(title, stored.newWikitext, stored.revid);
-                stored.cachedDiffHtml = diffBodyHtml;
-            }
-
             const summaryText = buildFixEditSummary(stored);
-            const diffTable = diffBodyHtml
-                ? '<table class="diff diff-contentalign-left" data-mw="interface"><colgroup><col class="diff-marker" /><col class="diff-content" /><col class="diff-marker" /><col class="diff-content" /></colgroup><tbody>' + diffBodyHtml + '</tbody></table>'
-                : '<div style="padding:10px; color:#54595d; text-align:center;">वर्तमान पृष्ठ से कोई अंतर नहीं मिला।</div>';
-
             const $diffRow = $j('<tr>')
                 .addClass('drm-diff-row')
+                .attr('data-diff-mode', mode)
                 .append(
                     $j('<td colspan="4" class="drm-diff-cell">').html(
                         '<div class="drm-diff-header">' +
-                        '<span><strong>विकिटेक्स्ट अंतर पूर्वावलोकन:</strong> ' + esc(title) +
-                        ' | <span style="color:#54595d;">सारांश: <code>' + esc(summaryText) + '</code></span></span>' +
+                        '<span><strong>पूर्वावलोकन:</strong> ' + esc(title) +
+                        ' | <span style="color:#54595d;">सारांश: <code>' + esc(summaryText) + '</code></span>' +
+                        '<span class="drm-diff-mode-tabs">' +
+                        '<button type="button" class="mw-ui-button drm-diff-tab-btn drm-diff-tab-wt">विकिटेक्स्ट अंतर</button>' +
+                        '<button type="button" class="mw-ui-button drm-diff-tab-btn drm-diff-tab-vis">यथादृश्य अंतर एवं पूर्वावलोकन</button>' +
+                        '</span></span>' +
                         '<button type="button" class="mw-ui-button drm-close-diff-btn" style="padding:2px 8px; font-size:11px; cursor:pointer;">पूर्वावलोकन बंद करें</button>' +
                         '</div>' +
-                        '<div class="drm-diff-scroll">' + diffTable + '</div>'
+                        '<div class="drm-diff-scroll"></div>'
                     )
                 );
 
+            await _renderRowDiffContent($diffRow, title, stored, mode);
             $row.after($diffRow);
-            $btn.prop('disabled', false).text('अंतर छिपाएँ');
+            $diffBtn.prop('disabled', false).text('अंतर छिपाएँ');
+            $visBtn.prop('disabled', false).text('यथादृश्य');
         } catch (err) {
-            $btn.prop('disabled', false).text('अंतर देखें');
+            removeDiffRowFor($row);
+            $diffBtn.prop('disabled', false).text('अंतर देखें');
+            $visBtn.prop('disabled', false).text('यथादृश्य');
             notify('अंतर लोड करने में त्रुटि (' + title + '): ' + formatMwApiError(err), { type: 'error' });
+        }
+    }
+
+    $j('#drm-results-tbody').on('click', '.drm-diff-preview-btn', function () {
+        _handleRowPreviewTrigger($j(this).closest('tr.drm-result-row'), null, false);
+    });
+
+    $j('#drm-results-tbody').on('click', '.drm-visual-preview-btn', function () {
+        _handleRowPreviewTrigger($j(this).closest('tr.drm-result-row'), 'visual', true);
+    });
+
+    $j('#drm-results-tbody').on('click', '.drm-diff-tab-wt', async function () {
+        const $diffRow = $j(this).closest('tr.drm-diff-row');
+        const $row = $diffRow.prev('tr.drm-result-row');
+        const title = $row.attr('data-title');
+        const stored = state.getFixResult(title);
+        if (!stored) return;
+        try {
+            await _renderRowDiffContent($diffRow, title, stored, 'wikitext');
+        } catch (err) {
+            notify('विकिटेक्स्ट अंतर लोड करने में त्रुटि: ' + formatMwApiError(err), { type: 'error' });
+        }
+    });
+
+    $j('#drm-results-tbody').on('click', '.drm-diff-tab-vis', async function () {
+        const $diffRow = $j(this).closest('tr.drm-diff-row');
+        const $row = $diffRow.prev('tr.drm-result-row');
+        const title = $row.attr('data-title');
+        const stored = state.getFixResult(title);
+        if (!stored) return;
+        try {
+            await _renderRowDiffContent($diffRow, title, stored, 'visual');
+        } catch (err) {
+            notify('यथादृश्य अंतर लोड करने में त्रुटि: ' + formatMwApiError(err), { type: 'error' });
         }
     });
 
