@@ -3,7 +3,7 @@
 // @bundle-ignore-start
 const { OPEN_TPL, CLOSE_TPL, TOOL_SUMMARY_TAG } = require('./constants');
 const { getIgnoredRanges, getLdrRanges, getRangeContaining } = require('./wikitextRanges');
-const { extractPrimaryTargetFromWikitext, canonicalClusterTargetKey } = require('./urlAndIds');
+const { extractPrimaryTargetFromWikitext, canonicalClusterTargetKey, isCompositeCitationWikitext } = require('./urlAndIds');
 const { calculateSimilarityPct } = require('./similarity');
 const {
     extractBalancedParamValue,
@@ -216,6 +216,35 @@ const _SAFE_ENRICH_PARAMS = [
     { key: 'work', aliases: ['work', 'website', 'newspaper', 'journal', 'magazine'] }
 ];
 
+function _isSingleTopLevelHarvOrCiteTemplate(content) {
+    // Allow trailing {{Dead link}} / punctuation after one citation or harv* template
+    const cleaned = String(content || '')
+        .replace(/<!--[\s\S]*?-->/g, ' ')
+        .replace(/\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:dead[_ ]?link|मृत[_ ]?कड़ी)(?:\|[^}]*)?\}\}/gi, ' ')
+        .replace(/[.\s।,;]+$/, '')
+        .trim();
+    if (!cleaned.startsWith(OPEN_TPL) || !cleaned.endsWith(CLOSE_TPL)) return false;
+    if (!/^\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:cite[\s_a-z]*|citation|harv(?:nb|col|colnb|s|txt)?|उद्धरण|सन्दर्भ|वेब\s+सन्दर्भ|पुस्तक\s+सन्दर्भ|समाचार\s+सन्दर्भ)(?=[|\s}])/i.test(cleaned)) {
+        return false;
+    }
+    let depth = 0;
+    for (let i = 0; i < cleaned.length - 1; ) {
+        if (cleaned.startsWith(OPEN_TPL, i)) {
+            depth++;
+            i += 2;
+        } else if (cleaned.startsWith(CLOSE_TPL, i)) {
+            depth--;
+            i += 2;
+            if (depth === 0) {
+                return i === cleaned.length;
+            }
+        } else {
+            i++;
+        }
+    }
+    return false;
+}
+
 function _isSingleTopLevelCiteTemplate(content) {
     const trimmed = String(content || '').trim();
     if (!trimmed.startsWith(OPEN_TPL) || !trimmed.endsWith(CLOSE_TPL)) return false;
@@ -289,9 +318,9 @@ function _enrichMasterTemplateContent(masterContent, cluster) {
     return beforeClose + insertions.join('') + CLOSE_TPL;
 }
 
-function _buildRTemplateRenameOps(wikitext, ignoredRanges, renamedDefaultGroupMap) {
+function _buildRTemplateRenameOps(wikitext, ignoredRanges, renamedOldNamesMap) {
     const ops = [];
-    if (!renamedDefaultGroupMap || Object.keys(renamedDefaultGroupMap).length === 0) {
+    if (!renamedOldNamesMap || Object.keys(renamedOldNamesMap).length === 0) {
         return ops;
     }
 
@@ -360,20 +389,55 @@ function _buildRTemplateRenameOps(wikitext, ignoredRanges, renamedDefaultGroupMa
 
         if (endBraces === -1 || pipePositions.length === 0) continue;
 
+        // First scan named args to determine exact group (group=, grp=, g=)
+        let rGroup = '';
+        const argSegments = [];
         for (let p = 0; p < pipePositions.length; p++) {
             const segStart = pipePositions[p] + 1;
             const segEnd = (p + 1 < pipePositions.length) ? pipePositions[p + 1] : (endBraces - 2);
             const rawArg = wikitext.slice(segStart, segEnd);
-            if (rawArg.indexOf('=') !== -1) continue;
-            const trimmedArg = rawArg.trim();
-            if (trimmedArg && Object.prototype.hasOwnProperty.call(renamedDefaultGroupMap, trimmedArg)) {
-                const targetName = renamedDefaultGroupMap[trimmedArg];
-                const leadWs = rawArg.slice(0, rawArg.indexOf(trimmedArg));
-                const trailWs = rawArg.slice(rawArg.indexOf(trimmedArg) + trimmedArg.length);
+            argSegments.push({ start: segStart, end: segEnd, raw: rawArg });
+
+            const eqIdx = rawArg.indexOf('=');
+            if (eqIdx !== -1) {
+                const pName = rawArg.slice(0, eqIdx).trim().toLowerCase();
+                if (pName === 'group' || pName === 'grp' || pName === 'g') {
+                    const pVal = rawArg.slice(eqIdx + 1).trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+                    rGroup = pVal;
+                }
+            }
+        }
+
+        for (let p = 0; p < argSegments.length; p++) {
+            const seg = argSegments[p];
+            const rawArg = seg.raw;
+            const eqIdx = rawArg.indexOf('=');
+            let valueOffset = 0;
+            let valRaw = rawArg;
+
+            if (eqIdx !== -1) {
+                const pName = rawArg.slice(0, eqIdx).trim().toLowerCase();
+                if (!/^[1-9]$/.test(pName)) continue;
+                valueOffset = eqIdx + 1;
+                valRaw = rawArg.slice(valueOffset);
+            }
+
+            const trimmedVal = valRaw.trim();
+            if (!trimmedVal) continue;
+            const quoteMatch = trimmedVal.match(/^(['"])([\s\S]*)\1$/);
+            const innerName = (quoteMatch ? quoteMatch[2] : trimmedVal).trim();
+            const mapKey = rGroup + '::' + innerName;
+
+            if (innerName && Object.prototype.hasOwnProperty.call(renamedOldNamesMap, mapKey)) {
+                const targetName = renamedOldNamesMap[mapKey];
+                const relIdx = valRaw.indexOf(trimmedVal);
+                const leadWs = valRaw.slice(0, relIdx);
+                const trailWs = valRaw.slice(relIdx + trimmedVal.length);
+                const rewrittenVal = quoteMatch ? (quoteMatch[1] + targetName + quoteMatch[1]) : targetName;
                 ops.push({
-                    start: segStart,
-                    end: segEnd,
-                    text: leadWs + targetName + trailWs
+                    start: seg.start + valueOffset,
+                    end: seg.end,
+                    text: leadWs + rewrittenVal + trailWs
                 });
             }
         }
@@ -382,9 +446,11 @@ function _buildRTemplateRenameOps(wikitext, ignoredRanges, renamedDefaultGroupMa
     return ops;
 }
 
+const _RP_FOLLOW_RE = /^[ \t\u00A0\u2000-\u200D\uFEFF]*(?:<!--[\s\S]*?-->[ \t\u00A0\u2000-\u200D\uFEFF]*)*\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:rp|rps|r\/p|pn|page[_ ]?needed|पृष्ठ(?:[_ ]?चाहिए)?|full[_ ]?citation[_ ]?needed|clarify|failed[_ ]?verification|fv)(?=[\s|}])/i;
+
 function _hasImmediatelyFollowingRp(wikitext, afterRefPos) {
-    const slice = wikitext.slice(afterRefPos, afterRefPos + 40);
-    return /^[ \t]*\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?rp(?=\s*\|)/i.test(slice);
+    const slice = wikitext.slice(afterRefPos, afterRefPos + 120);
+    return _RP_FOLLOW_RE.test(slice);
 }
 
 function _computeClusterMinSimPct(cluster) {
@@ -397,6 +463,102 @@ function _computeClusterMinSimPct(cluster) {
         }
     }
     return minPair;
+}
+
+function _areRefsCompatibleForClustering(baseRef, candRef, criteria, minSim, useRpTemplate) {
+    if (baseRef.group !== candRef.group) return { match: false, rpNeeded: false };
+
+    if (
+        baseRef.normContent === candRef.normContent &&
+        ((!baseRef.targetKey && !candRef.targetKey) || _targetsMatchForClustering(baseRef, candRef))
+    ) {
+        return { match: true, rpNeeded: false };
+    }
+
+    if (criteria !== 'url_and_sim') {
+        return { match: false, rpNeeded: false };
+    }
+
+    // Never merge composite/bundled multi-source citations with single citations or via {{rp}}
+    if (baseRef.isComposite || candRef.isComposite) {
+        if (
+            baseRef.isComposite &&
+            candRef.isComposite &&
+            baseRef.diffKey === candRef.diffKey &&
+            _targetsMatchForClustering(baseRef, candRef)
+        ) {
+            const reqComposite = Math.max(minSim, 80);
+            if (calculateSimilarityPct(baseRef.normContent, candRef.normContent, reqComposite) >= reqComposite) {
+                return { match: true, rpNeeded: false };
+            }
+        }
+        return { match: false, rpNeeded: false };
+    }
+
+    if (_targetsMatchForClustering(baseRef, candRef)) {
+        const exactDiff = (baseRef.diffKey === candRef.diffKey);
+        if (exactDiff) {
+            const requiredSim = baseRef.isGenericRoot ? Math.max(minSim, 80) : minSim;
+            if (requiredSim <= 0 || calculateSimilarityPct(baseRef.normContent, candRef.normContent, requiredSim) >= requiredSim) {
+                return { match: true, rpNeeded: false };
+            }
+            return { match: false, rpNeeded: false };
+        }
+
+        const rpCompatible = Boolean(useRpTemplate) &&
+            !baseRef.hasNestedPageMarkup &&
+            !candRef.hasNestedPageMarkup &&
+            baseRef.nonPageDiffKey === candRef.nonPageDiffKey;
+
+        if (rpCompatible) {
+            const bothSingleTpl = baseRef.isSingleCiteOrHarv && candRef.isSingleCiteOrHarv;
+            if (bothSingleTpl) {
+                const reqSim = baseRef.isGenericRoot ? Math.max(minSim, 80) : minSim;
+                if (reqSim <= 0 || calculateSimilarityPct(baseRef.strippedNorm, candRef.strippedNorm, reqSim) >= reqSim) {
+                    return { match: true, rpNeeded: true };
+                }
+            } else {
+                const reqProseSim = Math.max(minSim, 80);
+                if (
+                    baseRef.strippedNorm &&
+                    candRef.strippedNorm &&
+                    calculateSimilarityPct(baseRef.strippedNorm, candRef.strippedNorm, reqProseSim) >= reqProseSim
+                ) {
+                    return { match: true, rpNeeded: true };
+                }
+            }
+        }
+        return { match: false, rpNeeded: false };
+    }
+
+    // Target-less identical citation/harv templates differing only by page numbers (only in opt-in {{rp}} mode)
+    if (
+        useRpTemplate &&
+        !baseRef.targetKey &&
+        !candRef.targetKey &&
+        !baseRef.isWikipediaPrimary &&
+        !candRef.isWikipediaPrimary &&
+        !baseRef.hasNestedPageMarkup &&
+        !candRef.hasNestedPageMarkup &&
+        baseRef.nonPageDiffKey === candRef.nonPageDiffKey &&
+        baseRef.diffKey !== candRef.diffKey &&
+        (baseRef.pageRangeText || candRef.pageRangeText) &&
+        baseRef.isSingleCiteOrHarv &&
+        candRef.isSingleCiteOrHarv &&
+        baseRef.strippedNorm &&
+        candRef.strippedNorm &&
+        baseRef.strippedNorm.length >= 15
+    ) {
+        const reqTplSim = Math.max(minSim, 90);
+        if (
+            baseRef.strippedNorm === candRef.strippedNorm ||
+            calculateSimilarityPct(baseRef.strippedNorm, candRef.strippedNorm, reqTplSim) >= reqTplSim
+        ) {
+            return { match: true, rpNeeded: true };
+        }
+    }
+
+    return { match: false, rpNeeded: false };
 }
 
 function _hasUnresolvedDuplicateRefs(wikitext, useRpTemplate) {
@@ -418,11 +580,16 @@ function _hasUnresolvedDuplicateRefs(wikitext, useRpTemplate) {
             name: tk.name || '',
             group: tk.group || '',
             normContent: _normalizeRefContentForExactMatch(tk.content),
+            strippedNorm: _normalizeRefContentForExactMatch(stripPageLocatorsForRp(tk.content)),
             targetKey: target.key,
             clusterKey: canonicalClusterTargetKey(target.key),
             isGenericRoot: target.isGenericRoot,
+            isWikipediaPrimary: target.isWikipediaPrimary,
+            isComposite: isCompositeCitationWikitext(tk.content),
+            isSingleCiteOrHarv: _isSingleTopLevelHarvOrCiteTemplate(tk.content),
             diffKey: bd.fullDiffKey,
             nonPageDiffKey: bd.nonPageDiffKey,
+            pageRangeText: bd.pageRangeText,
             hasNestedPageMarkup: bd.hasNestedPageMarkup
         };
 
@@ -433,34 +600,17 @@ function _hasUnresolvedDuplicateRefs(wikitext, useRpTemplate) {
         }
     }
 
-    function refsMatchUnresolved(a, b) {
-        if (a.group !== b.group) return false;
-        if (
-            a.normContent === b.normContent &&
-            ((!a.targetKey && !b.targetKey) || _targetsMatchForClustering(a, b))
-        ) {
-            return true;
-        }
-        if (_targetsMatchForClustering(a, b)) {
-            const compatibleDiff = (a.diffKey === b.diffKey) ||
-                (useRpTemplate && !a.hasNestedPageMarkup && !b.hasNestedPageMarkup && a.nonPageDiffKey === b.nonPageDiffKey);
-            if (compatibleDiff) {
-                if (a.isGenericRoot) {
-                    return calculateSimilarityPct(a.normContent, b.normContent, 80) >= 80;
-                }
-                return true;
-            }
-        }
-        return false;
-    }
-
     for (let i = 0; i < inlineRefs.length; i++) {
         const a = inlineRefs[i];
         for (let j = i + 1; j < inlineRefs.length; j++) {
-            if (refsMatchUnresolved(a, inlineRefs[j])) return true;
+            if (_areRefsCompatibleForClustering(a, inlineRefs[j], 'url_and_sim', 0, useRpTemplate).match) {
+                return true;
+            }
         }
         for (let k = 0; k < ldrNamedRefs.length; k++) {
-            if (a.diffKey === ldrNamedRefs[k].diffKey && refsMatchUnresolved(a, ldrNamedRefs[k])) {
+            const ldrCand = ldrNamedRefs[k];
+            const res = _areRefsCompatibleForClustering(ldrCand, a, 'url_and_sim', 0, useRpTemplate);
+            if (res.match && !(res.rpNeeded && ldrCand.diffKey !== ldrCand.nonPageDiffKey)) {
                 return true;
             }
         }
@@ -518,6 +668,7 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
             }
 
             const normContent = _normalizeRefContentForExactMatch(rawTk.content);
+            const strippedContent = stripPageLocatorsForRp(rawTk.content);
             const bd = extractDiffBreakdown(rawTk.content);
 
             refTokens.push({
@@ -527,6 +678,8 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
                 isInsideLDR: rawTk.isInsideLDR,
                 ldrRangeId: rawTk.ldrRangeId,
                 isWikipediaPrimary: target.isWikipediaPrimary,
+                isComposite: isCompositeCitationWikitext(rawTk.content),
+                isSingleCiteOrHarv: _isSingleTopLevelHarvOrCiteTemplate(rawTk.content),
                 name: rawTk.name,
                 group: rawTk.group,
                 follow: rawTk.follow,
@@ -534,6 +687,7 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
                 extraAttrsRaw: rawTk.extraAttrsRaw,
                 content: rawTk.content,
                 normContent: normContent,
+                strippedNorm: _normalizeRefContentForExactMatch(strippedContent),
                 primaryUrl: target.url,
                 targetKey: target.key,
                 clusterKey: canonicalClusterTargetKey(target.key),
@@ -587,28 +741,7 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
     });
 
     function checkPairMatch(baseRef, candRef) {
-        if (baseRef.group !== candRef.group) return { match: false, rpNeeded: false };
-        if (
-            baseRef.normContent === candRef.normContent &&
-            ((!baseRef.targetKey && !candRef.targetKey) || _targetsMatchForClustering(baseRef, candRef))
-        ) {
-            return { match: true, rpNeeded: false };
-        }
-        if (criteria === 'url_and_sim' && _targetsMatchForClustering(baseRef, candRef)) {
-            const exactDiff = (baseRef.diffKey === candRef.diffKey);
-            const rpCompatible = useRpTemplate &&
-                !baseRef.hasNestedPageMarkup &&
-                !candRef.hasNestedPageMarkup &&
-                baseRef.nonPageDiffKey === candRef.nonPageDiffKey;
-
-            if (exactDiff || rpCompatible) {
-                const requiredSim = baseRef.isGenericRoot ? Math.max(minSim, 80) : minSim;
-                if (requiredSim <= 0 || calculateSimilarityPct(baseRef.normContent, candRef.normContent, requiredSim) >= requiredSim) {
-                    return { match: true, rpNeeded: !exactDiff && rpCompatible };
-                }
-            }
-        }
-        return { match: false, rpNeeded: false };
+        return _areRefsCompatibleForClustering(baseRef, candRef, criteria, minSim, useRpTemplate);
     }
 
     const assignedCluster = new Array(fullRefs.length).fill(-1);
@@ -634,15 +767,16 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
 
         // Check if this inline ref/cluster matches an existing named LDR definition (without modifying the LDR block)
         let matchedLdrRef = null;
-        if (matchLdr && !usesRp && ldrNamedRefs.length > 0) {
+        if (matchLdr && ldrNamedRefs.length > 0) {
             for (let lIdx = 0; lIdx < ldrNamedRefs.length; lIdx++) {
                 const ldrCand = ldrNamedRefs[lIdx];
-                if (ldrCand.diffKey !== baseRef.diffKey) continue;
                 const ldrMatch = checkPairMatch(ldrCand, baseRef);
-                if (ldrMatch.match && !ldrMatch.rpNeeded) {
-                    matchedLdrRef = ldrCand;
-                    break;
-                }
+                if (!ldrMatch.match) continue;
+                // Allow {{rp}} against a read-only LDR anchor only if the LDR definition has no page locator of its own
+                if (ldrMatch.rpNeeded && ldrCand.diffKey !== ldrCand.nonPageDiffKey) continue;
+                matchedLdrRef = ldrCand;
+                if (ldrMatch.rpNeeded) usesRp = true;
+                break;
             }
         }
 
@@ -657,7 +791,6 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
 
     const replacementsMap = new Map();
     const renamedOldNamesMap = Object.create(null);
-    const renamedDefaultGroupMap = Object.create(null);
     const nameCounter = { val: 0 };
     let mergedCount = 0;
     let activeGroupsCount = 0;
@@ -707,12 +840,15 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
         for (let m = 0; m < cluster.length; m++) {
             const oldName = cluster[m].name;
             if (oldName && oldName !== chosenName && !conflictedNamesSet.has(clusterGroup + '::' + oldName)) {
-                const oldKey = clusterGroup + '::' + oldName;
-                renamedOldNamesMap[oldKey] = chosenName;
-                if (clusterGroup === '') {
-                    renamedDefaultGroupMap[oldName] = chosenName;
-                }
+                renamedOldNamesMap[clusterGroup + '::' + oldName] = chosenName;
             }
+        }
+
+        function buildMemberRpSuffix(member) {
+            if (!clusterObj.isRpCluster || !member.pageRangeText || _hasImmediatelyFollowingRp(wikitext, member.end)) {
+                return '';
+            }
+            return '{{rp|' + member.pageRangeText + '}}';
         }
 
         if (ldrAnchor) {
@@ -721,10 +857,11 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
             for (let s = 0; s < cluster.length; s++) {
                 const dupSelfAttrs = _buildRefTagOpenAttrs(chosenName, clusterGroup, cluster[s].extraAttrsRaw);
                 const dupSelfTag = '<ref ' + dupSelfAttrs + ' />';
+                const baseSelf = cluster[s].extraAttrsRaw ? dupSelfTag : selfClosingTag;
                 replacementsMap.set(cluster[s].start, {
                     start: cluster[s].start,
                     end: cluster[s].end,
-                    text: cluster[s].extraAttrsRaw ? dupSelfTag : selfClosingTag
+                    text: baseSelf + buildMemberRpSuffix(cluster[s])
                 });
                 mergedCount++;
             }
@@ -747,11 +884,7 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
         }
 
         const masterAttrs = _buildRefTagOpenAttrs(chosenName, clusterGroup, cluster[0].extraAttrsRaw || bestRef.extraAttrsRaw);
-        const masterTagBase = '<ref ' + masterAttrs + '>' + masterContent + '</ref>';
-        const masterRpSuffix = (clusterObj.isRpCluster && cluster[0].pageRangeText && !_hasImmediatelyFollowingRp(wikitext, cluster[0].end))
-            ? ('{{rp|' + cluster[0].pageRangeText + '}}')
-            : '';
-        const masterTag = masterTagBase + masterRpSuffix;
+        const masterTag = '<ref ' + masterAttrs + '>' + masterContent + '</ref>' + buildMemberRpSuffix(cluster[0]);
 
         const selfClosingAttrs = _buildRefTagOpenAttrs(chosenName, clusterGroup, '');
         const selfClosingTagBase = '<ref ' + selfClosingAttrs + ' />';
@@ -767,13 +900,10 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
         for (let s = 1; s < cluster.length; s++) {
             const dupSelfAttrs = _buildRefTagOpenAttrs(chosenName, clusterGroup, cluster[s].extraAttrsRaw);
             const dupSelfBase = cluster[s].extraAttrsRaw ? ('<ref ' + dupSelfAttrs + ' />') : selfClosingTagBase;
-            const dupRpSuffix = (clusterObj.isRpCluster && cluster[s].pageRangeText && !_hasImmediatelyFollowingRp(wikitext, cluster[s].end))
-                ? ('{{rp|' + cluster[s].pageRangeText + '}}')
-                : '';
             replacementsMap.set(cluster[s].start, {
                 start: cluster[s].start,
                 end: cluster[s].end,
-                text: dupSelfBase + dupRpSuffix
+                text: dupSelfBase + buildMemberRpSuffix(cluster[s])
             });
             mergedCount++;
         }
@@ -833,8 +963,8 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
         }
     }
 
-    // Remap {{r|oldName}} positional calls when oldName in default group was merged
-    const rTemplateOps = _buildRTemplateRenameOps(wikitext, ignoredRanges, renamedDefaultGroupMap);
+    // Remap {{r|oldName}} and {{r|group=...|oldName}} calls for all renamed refs
+    const rTemplateOps = _buildRTemplateRenameOps(wikitext, ignoredRanges, renamedOldNamesMap);
     for (let rIdx = 0; rIdx < rTemplateOps.length; rIdx++) {
         replacementsMap.set(rTemplateOps[rIdx].start, rTemplateOps[rIdx]);
     }

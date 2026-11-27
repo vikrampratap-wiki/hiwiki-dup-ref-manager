@@ -381,7 +381,8 @@ function initUnifiedDupRefUI(initialMode, env) {
             store.setItem(DRAFT_STORAGE_KEY, JSON.stringify({
                 boxA: $j('#drm-input-a').val() || '',
                 boxB: $j('#drm-input-b').val() || '',
-                mode: state.activeMode
+                mode: state.activeMode,
+                useRp: $j('#drm-use-rp').is(':checked') || $j('#drm-sandbox-use-rp').is(':checked')
             }));
         } catch (e) {
             // ignore storage quota/security errors
@@ -560,6 +561,9 @@ function initUnifiedDupRefUI(initialMode, env) {
     } else if (restoredDraft) {
         if (restoredDraft.boxA) $j('#drm-input-a').val(restoredDraft.boxA);
         if (restoredDraft.boxB) $j('#drm-input-b').val(restoredDraft.boxB);
+        if (typeof restoredDraft.useRp === 'boolean') {
+            $j('#drm-use-rp, #drm-sandbox-use-rp').prop('checked', restoredDraft.useRp);
+        }
         if (restoredDraft.mode && !getParamVal('mode')) {
             switchMode(restoredDraft.mode);
         }
@@ -884,6 +888,12 @@ function initUnifiedDupRefUI(initialMode, env) {
 
     $j('#drm-use-rp').on('change', function () {
         $j('#drm-sandbox-use-rp').prop('checked', $j(this).is(':checked'));
+        if (!isInitializing) saveDraftToSession();
+    });
+
+    $j('#drm-sandbox-use-rp').on('change', function () {
+        $j('#drm-use-rp').prop('checked', $j(this).is(':checked'));
+        if (!isInitializing) saveDraftToSession();
     });
 
     $j('#drm-sandbox-run-btn').on('click', function () {

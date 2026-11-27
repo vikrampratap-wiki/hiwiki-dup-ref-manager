@@ -617,6 +617,100 @@ function extractPrimaryTargetFromWikitext(refContent) {
     return emptyResult;
 }
 
+const _TOP_CITE_TPL_RE = /^\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:cite[\s_a-z]*|citation|harv(?:nb|col|colnb|s|txt)?|उद्धरण|सन्दर्भ|वेब\s+सन्दर्भ|पुस्तक\s+सन्दर्भ|समाचार\s+सन्दर्भ)(?=[|\s}])/i;
+const _TOP_WEBARCHIVE_TPL_RE = /^\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?webarchive(?=[|\s}])/i;
+
+function isCompositeCitationWikitext(rawContent) {
+    if (!rawContent || typeof rawContent !== 'string') return false;
+    const cleaned = rawContent.replace(/<!--[\s\S]*?-->/g, ' ').trim();
+    if (!cleaned) return false;
+
+    // 1. Count top-level citation templates outside nested braces
+    let citeCount = 0;
+    let nonCiteTextParts = [];
+    let tplDepth = 0;
+    let nonCiteCopyStart = 0;
+    let inArchiveTpl = false;
+    let len = cleaned.length;
+
+    for (let i = 0; i < len; ) {
+        if (cleaned.startsWith('{{', i)) {
+            if (tplDepth === 0) {
+                nonCiteTextParts.push(cleaned.slice(nonCiteCopyStart, i));
+                const head = cleaned.slice(i, i + 64);
+                if (_TOP_CITE_TPL_RE.test(head)) {
+                    citeCount++;
+                    inArchiveTpl = false;
+                } else {
+                    inArchiveTpl = _TOP_WEBARCHIVE_TPL_RE.test(head);
+                }
+            }
+            tplDepth++;
+            i += 2;
+            continue;
+        }
+        if (cleaned.startsWith('}}', i)) {
+            if (tplDepth > 0) {
+                tplDepth--;
+                if (tplDepth === 0) {
+                    if (!inArchiveTpl) {
+                        // Keep non-citation template text? Only top-level non-cite text is outside templates
+                    }
+                    inArchiveTpl = false;
+                    nonCiteCopyStart = i + 2;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i++;
+    }
+    if (tplDepth === 0 && nonCiteCopyStart < len) {
+        nonCiteTextParts.push(cleaned.slice(nonCiteCopyStart));
+    }
+
+    if (citeCount >= 2) {
+        return true;
+    }
+
+    // 2. If single cite template, check whether it has multiple distinct canonical IDs of same type (excluding ISBN-10/13 pair)
+    const strippedForUrl = cleaned
+        .replace(/\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?webarchive\b[^}]*\}\}/gi, ' ')
+        .replace(/\|\s*(?:archive-?url|author-?link\d*|editor-?link\d*|translator-?link\d*|publisher-?link|via)\s*=\s*[^|\}]*/gi, ' ');
+
+    const idList = extractIdentifiersFromText(strippedForUrl);
+    const seenByType = Object.create(null);
+    for (let k = 0; k < idList.length; k++) {
+        const tp = idList[k].type;
+        const canon = canonicalClusterTargetKey(idList[k].key) || idList[k].key;
+        if (!seenByType[tp]) {
+            seenByType[tp] = new Set();
+        }
+        seenByType[tp].add(canon);
+        if (seenByType[tp].size >= 2) {
+            return true;
+        }
+    }
+
+    // 3. Multiple distinct non-ignored external URLs when not wrapped in a single citation template
+    if (citeCount === 0) {
+        const distinctUrlKeys = new Set();
+        const urlRe = /(?:^|[\s\[=(|])((?:https?:)?\/\/[^\s|<>"'\[\]{}]+)/gi;
+        let m;
+        while ((m = urlRe.exec(nonCiteTextParts.join(' '))) !== null) {
+            const normU = normalizeExternalUrl(m[1]);
+            if (!normU || isWikipediaUrl(normU) || isIgnoredUrl(normU, '')) continue;
+            const uk = normalizeUrlKey(normU);
+            if (uk) distinctUrlKeys.add(uk);
+            if (distinctUrlKeys.size >= 2) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
 // @bundle-ignore-start
 module.exports = {
     isWikipediaUrl,
@@ -627,6 +721,7 @@ module.exports = {
     extractIdentifiersFromText,
     extractPrimaryTargetFromWikitext,
     isbn10To13,
-    canonicalClusterTargetKey
+    canonicalClusterTargetKey,
+    isCompositeCitationWikitext
 };
 // @bundle-ignore-end

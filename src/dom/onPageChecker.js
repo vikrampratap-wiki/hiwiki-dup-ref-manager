@@ -119,11 +119,30 @@ function _openInPlaceQuickFixModal(targetDoc, env, client, pageName, pageTitleCl
 
     const footer = targetDoc.createElement('div');
     footer.className = 'drm-quickfix-footer';
+    footer.style.justifyContent = 'space-between';
+    footer.style.alignItems = 'center';
+
+    const rpLabel = targetDoc.createElement('label');
+    rpLabel.style.fontSize = '12px';
+    rpLabel.style.cursor = 'pointer';
+    const rpChk = targetDoc.createElement('input');
+    rpChk.type = 'checkbox';
+    rpChk.className = 'drm-quickfix-rp-chk';
+    rpChk.style.marginRight = '5px';
+    rpChk.disabled = true;
+    rpLabel.appendChild(rpChk);
+    rpLabel.appendChild(targetDoc.createTextNode('भिन्न पृष्ठों वाले समान स्रोत को '));
+    const rpCode = targetDoc.createElement('code');
+    rpCode.textContent = '{{rp}}';
+    rpLabel.appendChild(rpCode);
+    rpLabel.appendChild(targetDoc.createTextNode(' से जोड़ें'));
+
     const saveBtn = targetDoc.createElement('button');
     saveBtn.type = 'button';
     saveBtn.className = 'mw-ui-button mw-ui-progressive drm-quickfix-save-btn';
     saveBtn.textContent = 'संशोधन सहेजें';
     saveBtn.disabled = true;
+    footer.appendChild(rpLabel);
     footer.appendChild(saveBtn);
 
     box.appendChild(header);
@@ -133,6 +152,96 @@ function _openInPlaceQuickFixModal(targetDoc, env, client, pageName, pageTitleCl
     (targetDoc.body || targetDoc.documentElement).appendChild(overlay);
 
     const targetTitle = pageTitleClean || pageName;
+    let currentAnalysis = null;
+    let currentRealTitle = targetTitle;
+    let loadedWikitext = '';
+    let loadedRev = null;
+
+    async function renderModalAnalysis(useRpFlag) {
+        if (!loadedRev) return;
+        saveBtn.disabled = true;
+        body.textContent = 'विकिटेक्स्ट विश्लेषण एवं अंतर लोड हो रहा है...';
+
+        const analysis = consolidateDuplicateRefsInWikitext(loadedWikitext, 'url_and_sim', 0, 'if_clean', {
+            useRpTemplate: Boolean(useRpFlag)
+        });
+        analysis.revid = loadedRev.revid;
+        analysis.timestamp = loadedRev.timestamp;
+        currentAnalysis = analysis;
+
+        if (!analysis.changed) {
+            body.textContent = useRpFlag
+                ? 'विकिटेक्स्ट में {{rp}} मोड के बाद भी कोई एकीकरण योग्य द्विरुक्त सन्दर्भ परिवर्तन नहीं मिला।'
+                : 'विकिटेक्स्ट में कोई एकीकरण योग्य द्विरुक्त सन्दर्भ परिवर्तन नहीं मिला (यदि सन्दर्भ भिन्न पृष्ठों पर हैं तो नीचे {{rp}} विकल्प चुनकर पुनः देखें)।';
+            return;
+        }
+
+        let diffHtml = '';
+        try {
+            diffHtml = await client.compareWikitext(currentRealTitle, analysis.newWikitext, analysis.revid);
+        } catch (cmpErr) {
+            diffHtml = '';
+        }
+
+        body.innerHTML = '';
+        const sumDiv = targetDoc.createElement('div');
+        sumDiv.style.marginBottom = '8px';
+        sumDiv.style.fontSize = '12px';
+        const sumStrong = targetDoc.createElement('strong');
+        sumStrong.textContent = 'संपादन सारांश: ';
+        const sumCode = targetDoc.createElement('code');
+        sumCode.textContent = buildFixEditSummary(analysis);
+        sumDiv.appendChild(sumStrong);
+        sumDiv.appendChild(sumCode);
+        body.appendChild(sumDiv);
+
+        const diffWrap = targetDoc.createElement('div');
+        diffWrap.className = 'drm-quickfix-diff';
+        if (diffHtml) {
+            diffWrap.innerHTML = '<table class="diff diff-contentalign-left"><colgroup><col class="diff-marker" /><col class="diff-content" /><col class="diff-marker" /><col class="diff-content" /></colgroup><tbody>' + diffHtml + '</tbody></table>';
+        } else {
+            const pre = targetDoc.createElement('pre');
+            pre.style.whiteSpace = 'pre-wrap';
+            pre.style.fontSize = '12px';
+            pre.textContent = 'एकीकृत सन्दर्भ: ' + analysis.mergedCount + (analysis.templateRemoved ? ' | रखरखाव साँचा हटाया गया' : '');
+            diffWrap.appendChild(pre);
+        }
+        body.appendChild(diffWrap);
+        saveBtn.disabled = false;
+    }
+
+    rpChk.addEventListener('change', function () {
+        renderModalAnalysis(rpChk.checked);
+    });
+
+    saveBtn.addEventListener('click', async function () {
+        if (!currentAnalysis || !currentAnalysis.changed) return;
+        saveBtn.disabled = true;
+        saveBtn.textContent = 'सहेजा जा रहा है...';
+        try {
+            await client.saveFixedWikitextToPage(currentRealTitle, currentAnalysis);
+            saveBtn.textContent = 'सहेजा गया';
+            if (env && typeof env.notify === 'function') {
+                env.notify('संशोधन सफलतापूर्वक सहेजा गया।', { type: 'success' });
+            }
+            setTimeout(function () {
+                try {
+                    overlay.remove();
+                    if (typeof location !== 'undefined' && typeof location.reload === 'function') {
+                        location.reload();
+                    }
+                } catch (e) {
+                    // ignore in headless tests
+                }
+            }, 300);
+        } catch (saveErr) {
+            saveBtn.disabled = false;
+            saveBtn.textContent = 'संशोधन सहेजें';
+            if (env && typeof env.notify === 'function') {
+                env.notify('सहेजने में त्रुटि: ' + formatMwApiError(saveErr), { type: 'error' });
+            }
+        }
+    });
 
     (async function () {
         try {
@@ -145,78 +254,11 @@ function _openInPlaceQuickFixModal(targetDoc, env, client, pageName, pageTitleCl
                 body.textContent = 'पृष्ठ का विकिटेक्स्ट उपलब्ध नहीं है।';
                 return;
             }
-            const realTitle = page.title || targetTitle;
-            const rev = page.revisions[0];
-            const wikitext = (rev.slots && rev.slots.main) ? rev.slots.main.content : '';
-            const analysis = consolidateDuplicateRefsInWikitext(wikitext, 'url_and_sim', 0, 'if_clean');
-            analysis.revid = rev.revid;
-            analysis.timestamp = rev.timestamp;
-
-            if (!analysis.changed) {
-                body.textContent = 'विकिटेक्स्ट में कोई एकीकरण योग्य द्विरुक्त सन्दर्भ परिवर्तन नहीं मिला (सम्भवतः सन्दर्भ भिन्न पृष्ठों या साँचों में हैं)।';
-                return;
-            }
-
-            let diffHtml = '';
-            try {
-                diffHtml = await client.compareWikitext(realTitle, analysis.newWikitext, analysis.revid);
-            } catch (cmpErr) {
-                diffHtml = '';
-            }
-
-            body.innerHTML = '';
-            const sumDiv = targetDoc.createElement('div');
-            sumDiv.style.marginBottom = '8px';
-            sumDiv.style.fontSize = '12px';
-            const sumStrong = targetDoc.createElement('strong');
-            sumStrong.textContent = 'संपादन सारांश: ';
-            const sumCode = targetDoc.createElement('code');
-            sumCode.textContent = buildFixEditSummary(analysis);
-            sumDiv.appendChild(sumStrong);
-            sumDiv.appendChild(sumCode);
-            body.appendChild(sumDiv);
-
-            const diffWrap = targetDoc.createElement('div');
-            diffWrap.className = 'drm-quickfix-diff';
-            if (diffHtml) {
-                diffWrap.innerHTML = '<table class="diff diff-contentalign-left"><colgroup><col class="diff-marker" /><col class="diff-content" /><col class="diff-marker" /><col class="diff-content" /></colgroup><tbody>' + diffHtml + '</tbody></table>';
-            } else {
-                const pre = targetDoc.createElement('pre');
-                pre.style.whiteSpace = 'pre-wrap';
-                pre.style.fontSize = '12px';
-                pre.textContent = 'एकीकृत सन्दर्भ: ' + analysis.mergedCount + (analysis.templateRemoved ? ' | रखरखाव साँचा हटाया गया' : '');
-                diffWrap.appendChild(pre);
-            }
-            body.appendChild(diffWrap);
-
-            saveBtn.disabled = false;
-            saveBtn.addEventListener('click', async function () {
-                saveBtn.disabled = true;
-                saveBtn.textContent = 'सहेजा जा रहा है...';
-                try {
-                    await client.saveFixedWikitextToPage(realTitle, analysis);
-                    saveBtn.textContent = 'सहेजा गया';
-                    if (env && typeof env.notify === 'function') {
-                        env.notify('संशोधन सफलतापूर्वक सहेजा गया।', { type: 'success' });
-                    }
-                    setTimeout(function () {
-                        try {
-                            overlay.remove();
-                            if (typeof location !== 'undefined' && typeof location.reload === 'function') {
-                                location.reload();
-                            }
-                        } catch (e) {
-                            // ignore in headless tests
-                        }
-                    }, 300);
-                } catch (saveErr) {
-                    saveBtn.disabled = false;
-                    saveBtn.textContent = 'संशोधन सहेजें';
-                    if (env && typeof env.notify === 'function') {
-                        env.notify('सहेजने में त्रुटि: ' + formatMwApiError(saveErr), { type: 'error' });
-                    }
-                }
-            });
+            currentRealTitle = page.title || targetTitle;
+            loadedRev = page.revisions[0];
+            loadedWikitext = (loadedRev.slots && loadedRev.slots.main) ? loadedRev.slots.main.content : '';
+            rpChk.disabled = false;
+            await renderModalAnalysis(false);
         } catch (err) {
             body.textContent = 'लोड करने में त्रुटि: ' + formatMwApiError(err);
         }

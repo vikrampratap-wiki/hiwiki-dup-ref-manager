@@ -8,7 +8,8 @@ const {
     normalizeUrlKey,
     extractIdentifiersFromText,
     isbn10To13,
-    canonicalClusterTargetKey
+    canonicalClusterTargetKey,
+    isCompositeCitationWikitext
 } = require('../../../src/core/urlAndIds');
 const {
     extractDiffBreakdown,
@@ -496,4 +497,92 @@ test('v6.2 UI: sessionStorage draft restore/clear, Sandbox dry-run tab, low-sim 
     assert.equal(savedEdits.length, 1);
     assert.ok(savedEdits[0].params.text.includes('C1b<ref name="'));
     assert.ok(savedEdits[0].params.text.includes('C2b<ref>{{cite web|url=https://c2.example.org/b|title=Cluster Two}}</ref>'));
+});
+
+test('v6.2 rp-hardening: composite multi-source refs, prose notes/quotes, targetless cites/harvnb, Devanagari/decimal {{rp}}, |at=/mid-prose stripping, LDR+rp, and {{r|group|"..."}}', () => {
+    // 1. Composite multi-citation & outside prose quote protection
+    assert.equal(
+        isCompositeCitationWikitext('(a) {{citation|last=Dyson|isbn=9780198829058|pages=14}}; (b) {{citation|last=Robb|isbn=9780230345492|page=46}}'),
+        true
+    );
+    assert.equal(
+        isCompositeCitationWikitext('{{cite book|title=भारत|url=https://books.google.com/a|isbn=9780198829058|page=14}}'),
+        false
+    );
+
+    const compositeWt = [
+        'अ<ref name="Combined">{{citation|last=Dyson|isbn=978-0-19-882905-8|pages=14–15}}; {{citation|last=Robb|isbn=978-0-230-34549-2|page=46}}</ref>',
+        'ब<ref name="Single">{{citation|last=Dyson|isbn=978-0-19-882905-8|page=219}}</ref>',
+        'स<ref name="QuoteNote">{{citation|last=Dyson|isbn=978-0-19-882905-8|page=1}} उद्धरण: "विशेष ऐतिहासिक उद्धरण यहाँ सुरक्षित रहना चाहिए"</ref>'
+    ].join(' ');
+    const compRes = consolidateDuplicateRefsInWikitext(compositeWt, 'url_and_sim', 0, false, { useRpTemplate: true });
+    assert.equal(compRes.changed, false);
+
+    // 2. Targetless {{cite book}} without ISBN/URL & {{harvnb}} differing only by page numbers
+    const noIdBookWt = 'क<ref>{{cite book|title=प्राचीन भारत|author=शर्मा|pages=47–49}}</ref> ख<ref>{{cite book|title=प्राचीन भारत|author=शर्मा|pages=54–74}}</ref>';
+    const noIdBookRes = consolidateDuplicateRefsInWikitext(noIdBookWt, 'url_and_sim', 0, false, { useRpTemplate: true });
+    assert.equal(noIdBookRes.changed, true);
+    assert.ok(noIdBookRes.newWikitext.includes('{{rp|47–49}}'));
+    assert.ok(noIdBookRes.newWikitext.includes('{{rp|54–74}}'));
+    assert.ok(!noIdBookRes.newWikitext.includes('|pages=47–49'));
+
+    const harvWt = 'क<ref>{{harvnb|Copland|2001|p=71}}</ref> ख<ref>{{harvnb|Copland|2001|pp=75–78}}</ref>';
+    const harvRes = consolidateDuplicateRefsInWikitext(harvWt, 'url_and_sim', 0, false, { useRpTemplate: true });
+    assert.equal(harvRes.changed, true);
+    assert.ok(harvRes.newWikitext.includes('{{harvnb|Copland|2001}}</ref>{{rp|71}}'));
+    assert.ok(harvRes.newWikitext.includes('/>{{rp|75–78}}'));
+
+    // 3. Devanagari numerals, decimal paragraphs, |at=/|loc=, and mid-prose page stripping
+    const devDecimalAtWt = [
+        'क<ref>{{cite book|title=इतिहास|isbn=9788100000010|pages=४७–४९}}</ref>',
+        'ख<ref>{{cite book|title=इतिहास|isbn=9788100000010|pages=४९–५२}}</ref>'
+    ].join(' ');
+    const devRes = consolidateDuplicateRefsInWikitext(devDecimalAtWt, 'url_and_sim', 0, false, { useRpTemplate: true });
+    assert.ok(devRes.newWikitext.includes('{{rp|४७–४९}}'));
+    assert.ok(devRes.newWikitext.includes('{{rp|४९–५२}}'));
+
+    const decAtWt = [
+        'क<ref>{{cite web|url=https://ex.org/r|title=Report|at=paras 27.3–27.4}}</ref>',
+        'ख<ref>{{cite web|url=https://ex.org/r|title=Report|loc=219, 262}}</ref>'
+    ].join(' ');
+    const decAtRes = consolidateDuplicateRefsInWikitext(decAtWt, 'url_and_sim', 0, false, { useRpTemplate: true });
+    assert.equal(decAtRes.changed, true);
+    assert.ok(!decAtRes.newWikitext.includes('|at='));
+    assert.ok(!decAtRes.newWikitext.includes('|loc='));
+    assert.ok(decAtRes.newWikitext.includes('{{rp|paras 27.3–27.4}}'));
+    assert.ok(decAtRes.newWikitext.includes('{{rp|219, 262}}'));
+
+    assert.equal(
+        stripPageLocatorsForRp('शर्मा, भारत, [[ISBN 9788100000010]], पृ. 47–49, दिल्ली।'),
+        'शर्मा, भारत, [[ISBN 9788100000010]], दिल्ली।'
+    );
+
+    // 4. Inline-to-LDR with useRpTemplate when LDR definition has no page numbers
+    const ldrRpWt = [
+        'क<ref>{{cite book|title=इतिहास|isbn=9788100000010|pages=47}}</ref>',
+        'ख<ref>{{cite book|title=इतिहास|isbn=9788100000010|pages=52}}</ref>',
+        '== सन्दर्भ ==',
+        '<references>',
+        '<ref name="hist">{{cite book|title=इतिहास|isbn=9788100000010}}</ref>',
+        '</references>'
+    ].join('\n');
+    const ldrRpRes = consolidateDuplicateRefsInWikitext(ldrRpWt, 'url_and_sim', 0, false, { useRpTemplate: true });
+    assert.equal(ldrRpRes.changed, true);
+    assert.equal(ldrRpRes.details[0].isLdrMatch, true);
+    assert.equal(ldrRpRes.details[0].refName, 'hist');
+    assert.ok(ldrRpRes.newWikitext.includes('क<ref name="hist" />{{rp|47}}'));
+    assert.ok(ldrRpRes.newWikitext.includes('ख<ref name="hist" />{{rp|52}}'));
+
+    // 5. {{r|group=web|"oldName"|p=25}}, {{r|1=oldName}}, and hair-space {{Rp}} repeat-collapse protection
+    const rGroupWt = [
+        'क<ref group="web" name="keep">{{cite web|url=https://ex.com/a|title=A}}</ref>',
+        'ख<ref group="web" name="drop">{{cite web|url=https://ex.com/a|title=A}}</ref>',
+        '{{r|group=web|"drop"|p=25}} {{r|group=web|1=drop}}',
+        'ग<ref name="book">{{cite book|title=B|isbn=9788100000027}}</ref>\u200A{{Rp|10}}<ref name="book" />\u200A{{pn}}'
+    ].join('\n');
+    const rGroupRes = consolidateDuplicateRefsInWikitext(rGroupWt, 'url_and_sim', 0, false);
+    assert.equal(rGroupRes.changed, true);
+    assert.ok(rGroupRes.newWikitext.includes('{{r|group=web|"keep"|p=25}}'));
+    assert.ok(rGroupRes.newWikitext.includes('{{r|group=web|1=keep}}'));
+    assert.equal(rGroupRes.collapsedRepeatCount, 0);
 });

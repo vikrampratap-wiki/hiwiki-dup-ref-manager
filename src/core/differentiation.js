@@ -223,11 +223,38 @@ function _canonicalizePageExpr(expr) {
         ' '
     );
     s = s.replace(/(\d)(?:वें|वाँ|वां|th|st|nd|rd)(?=$|[\s.,;:'"()\[\]।])/gi, '$1');
-    s = s.replace(/[:.\u0970]+/g, ' ');
+    s = s.replace(/[:\u0970]+/g, ' ');
+    s = s.replace(/(^|[^\d])\./g, '$1 ');
+    s = s.replace(/\.(?!\d)/g, ' ');
     s = s.replace(/\s+(?:से\s+लेकर|से|to|तथा|और|एवं|and)\s+/gi, '-');
     s = s.replace(/\s*[–—\-]\s*/g, '-');
     s = s.replace(/\s+तक(?=$|[\s.,;:'"()\[\]।])/g, '');
     s = s.replace(/\s*,\s*/g, ',');
+    s = s.replace(/\s+/g, ' ').trim();
+    return s;
+}
+
+function _formatPageForRpDisplay(rawExpr) {
+    const raw = String(rawExpr || '').trim();
+    if (!raw) return '';
+    const keepDevanagari = /[\u0966-\u096F]/.test(raw) && !/[0-9]/.test(raw);
+    let s = keepDevanagari ? raw : _toAsciiDigits(raw);
+    s = s.replace(
+        /\b(?:pp|pgs?|pages?|p\s*no|page\s*no|p)\b[.\u0970]?/gi,
+        ' '
+    );
+    s = s.replace(
+        /(?:^|[\s,(])(?:पृष्ठ(?:ों)?|पृ|पे(?:ज़|ज)|पन्नों|पन्ने|पन्ना|संख्या|सं|क्रमांक|क्र|नं|नंबर)[.\u0970]?(?=$|[\s:.,;\u0970)\-0-9\u0966-\u096F])/g,
+        ' '
+    );
+    s = s.replace(/(\d|[\u0966-\u096F])(?:वें|वाँ|वां|th|st|nd|rd)(?=$|[\s.,;:'"()\[\]।])/gi, '$1');
+    s = s.replace(/[:\u0970]+/g, ' ');
+    s = s.replace(/(^|[^\d\u0966-\u096F])\./g, '$1 ');
+    s = s.replace(/\.(?![\d\u0966-\u096F])/g, ' ');
+    s = s.replace(/\s+(?:से\s+लेकर|से|to|तथा|और|एवं|and)\s+/gi, '–');
+    s = s.replace(/\s*[–—\-]\s*/g, '–');
+    s = s.replace(/\s+तक(?=$|[\s.,;:'"()\[\]।])/g, '');
+    s = s.replace(/\s*,\s*/g, ', ');
     s = s.replace(/\s+/g, ' ').trim();
     return s;
 }
@@ -496,6 +523,7 @@ function extractDiffBreakdown(refContent) {
     const nonPageDiffs = [];
     let hasNestedPageMarkup = false;
     let firstCanonicalPage = '';
+    let firstRawPage = '';
 
     const pageVals = extractBalancedParamValue(refContent, _DIFF_PAGE_PARAMS);
     if (pageVals.length > 0) {
@@ -509,6 +537,7 @@ function extractDiffBreakdown(refContent) {
         });
         if (!hasNestedPageMarkup && canonPageVals[0]) {
             firstCanonicalPage = canonPageVals[0];
+            firstRawPage = pageVals.join(', ');
         }
         allDiffs.push('page:' + canonPageVals.join(','));
     }
@@ -551,6 +580,13 @@ function extractDiffBreakdown(refContent) {
     const uncommentedRef = refContent.replace(/<!--[\s\S]*?-->/g, ' ');
     const proseInput = _stripNonLocatorTemplateParamValues(uncommentedRef);
 
+    // Protect verbatim prose quotes outside templates (e.g. 'उद्धरण: "..."') inside nonPageDiffKey
+    const outsideTemplateProse = _stripTopLevelTemplates(uncommentedRef);
+    const proseQuoted = _extractQuotedSegments(outsideTemplateProse);
+    if (proseQuoted) {
+        nonPageDiffs.push('prosequote:' + proseQuoted);
+    }
+
     const pageSpans = _scanPageMentionsWithSpans(proseInput);
     const unlabeledRanges = _extractUnlabeledRangeMentions(uncommentedRef, pageSpans);
     const canonPlainPages = [];
@@ -571,6 +607,11 @@ function extractDiffBreakdown(refContent) {
         allDiffs.push('plainpage:' + canonPlainPages.join(','));
         if (!firstCanonicalPage && !hasNestedPageMarkup) {
             firstCanonicalPage = canonPlainPages.join(', ');
+            if (pageSpans.length > 0) {
+                firstRawPage = pageSpans.map(function (sp) { return sp.raw; }).join(', ');
+            } else {
+                firstRawPage = unlabeledRanges.join(', ');
+            }
         }
     }
 
@@ -598,8 +639,8 @@ function extractDiffBreakdown(refContent) {
         }
     }
 
-    const pageRangeText = (!hasNestedPageMarkup && firstCanonicalPage)
-        ? firstCanonicalPage.replace(/-/g, '–')
+    const pageRangeText = (!hasNestedPageMarkup && (firstRawPage || firstCanonicalPage))
+        ? _formatPageForRpDisplay(firstRawPage || firstCanonicalPage)
         : '';
 
     return {
@@ -614,9 +655,34 @@ function extractDifferentiatingParams(refContent) {
     return extractDiffBreakdown(refContent).fullDiffKey;
 }
 
+function _stripTopLevelTemplates(text) {
+    const s = String(text || '');
+    if (!s || s.indexOf('{{') === -1) return s;
+    const out = [];
+    let depth = 0;
+    let copyFrom = 0;
+    for (let i = 0; i < s.length; ) {
+        if (s.startsWith('{{', i)) {
+            if (depth === 0) out.push(s.slice(copyFrom, i));
+            depth++;
+            i += 2;
+        } else if (s.startsWith('}}', i)) {
+            if (depth > 0) {
+                depth--;
+                if (depth === 0) copyFrom = i + 2;
+            }
+            i += 2;
+        } else {
+            i++;
+        }
+    }
+    if (depth === 0 && copyFrom < s.length) out.push(s.slice(copyFrom));
+    return out.join(' ');
+}
+
 const _RP_STRIP_PAGE_PARAM_SET = new Set([
-    'page', 'pages', 'p', 'pp',
-    'पृष्ठ', 'पृ', 'पृष्ठ संख्या', 'पृष्ठों', 'पेज', 'पेज़', 'पन्ना', 'पन्ने'
+    'page', 'pages', 'at', 'loc', 'p', 'pp',
+    'पृष्ठ', 'पृ', 'पृष्ठ संख्या', 'पृष्ठों', 'पेज', 'पेज़', 'पन्ना', 'पन्ने', 'स्थान'
 ]);
 
 function stripPageLocatorsForRp(refContent) {
@@ -741,7 +807,109 @@ function stripPageLocatorsForRp(refContent) {
         }
     }
 
-    return res.trim();
+    // 3. Also strip mid-prose labeled page mentions strictly outside templates, wikilinks, comments, and URLs
+    const midPrefixRe = new RegExp(
+        '[,;:\\s]*' + _PAGE_PREFIX_KW + '(?:\\s*[:\\-]\\s*|\\s*)' + _PAGE_NUM_TOKEN + '(?:' + _PAGE_RANGE_SEP + _PAGE_NUM_TOKEN + ')*(?:\\s+तक)?(?=$|[\\s.,;।)\\]])',
+        'g'
+    );
+    const midSuffixRe = new RegExp(
+        '[,;:\\s]*[0-9\\u0966-\\u096F]+(?:' + _PAGE_RANGE_SEP + '[0-9\\u0966-\\u096F]+)*(?:वें|वाँ|वां|th|st|nd|rd)?\\s*(?:पृष्ठ(?:ों)?|पृ[.\\u0970]?|पे(?:ज़|ज)|पन्नों|पन्ने|पन्ना|pages?)(?:\\s+तक)?(?=$|[\\s.,;।)\\]])',
+        'g'
+    );
+
+    const rebuilt = [];
+    let segTplDepth = 0;
+    let segLinkDepth = 0;
+    let segInComment = false;
+    let segStart = 0;
+
+    function cleanPlainSeg(segText) {
+        if (!segText) return '';
+        // Preserve URL spans intact inside plain prose segments
+        const urlRe = /(?:https?:)?\/\/[^\s|<>"'\[\]{}]+/gi;
+        const parts = [];
+        let lastU = 0;
+        let um;
+        while ((um = urlRe.exec(segText)) !== null) {
+            parts.push(segText.slice(lastU, um.index).replace(midPrefixRe, '').replace(midSuffixRe, ''));
+            parts.push(um[0]);
+            lastU = um.index + um[0].length;
+        }
+        parts.push(segText.slice(lastU).replace(midPrefixRe, '').replace(midSuffixRe, ''));
+        const nextText = parts.join('');
+        if (nextText === segText) return segText;
+        return nextText.replace(/\s*,\s*(?=[,;।])/g, '');
+    }
+
+    for (let idx = 0; idx < res.length; ) {
+        if (segInComment) {
+            if (res.startsWith('-->', idx)) {
+                segInComment = false;
+                idx += 3;
+                rebuilt.push(res.slice(segStart, idx));
+                segStart = idx;
+            } else {
+                idx++;
+            }
+            continue;
+        }
+        if (res.startsWith('<!--', idx)) {
+            if (segTplDepth === 0 && segLinkDepth === 0) {
+                rebuilt.push(cleanPlainSeg(res.slice(segStart, idx)));
+                segStart = idx;
+            }
+            segInComment = true;
+            idx += 4;
+            continue;
+        }
+        if (res.startsWith('{{', idx)) {
+            if (segTplDepth === 0 && segLinkDepth === 0) {
+                rebuilt.push(cleanPlainSeg(res.slice(segStart, idx)));
+                segStart = idx;
+            }
+            segTplDepth++;
+            idx += 2;
+            continue;
+        }
+        if (res.startsWith('}}', idx)) {
+            if (segTplDepth > 0) segTplDepth--;
+            idx += 2;
+            if (segTplDepth === 0 && segLinkDepth === 0) {
+                rebuilt.push(res.slice(segStart, idx));
+                segStart = idx;
+            }
+            continue;
+        }
+        if (res.startsWith('[[', idx)) {
+            if (segTplDepth === 0 && segLinkDepth === 0) {
+                rebuilt.push(cleanPlainSeg(res.slice(segStart, idx)));
+                segStart = idx;
+            }
+            segLinkDepth++;
+            idx += 2;
+            continue;
+        }
+        if (res.startsWith(']]', idx)) {
+            if (segLinkDepth > 0) segLinkDepth--;
+            idx += 2;
+            if (segTplDepth === 0 && segLinkDepth === 0) {
+                rebuilt.push(res.slice(segStart, idx));
+                segStart = idx;
+            }
+            continue;
+        }
+        idx++;
+    }
+    if (segStart < res.length) {
+        if (segTplDepth === 0 && segLinkDepth === 0 && !segInComment) {
+            rebuilt.push(cleanPlainSeg(res.slice(segStart)));
+        } else {
+            rebuilt.push(res.slice(segStart));
+        }
+    }
+
+    res = rebuilt.join('').replace(/\s{2,}/g, ' ').replace(/^[,\s]+/, '').trim();
+    return res;
 }
 
 function isShorthandBackRef(text) {

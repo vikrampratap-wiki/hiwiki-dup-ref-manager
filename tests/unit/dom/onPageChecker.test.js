@@ -317,3 +317,91 @@ test('v6.2: onPageChecker [यहीं प्रीव्यू एवं ठ�
     assert.ok(notifications[0].msg.includes('सहेजा गया'));
 });
 
+test('v6.2: onPageChecker quick-fix modal .drm-quickfix-rp-chk toggles {{rp}} consolidation and saves', async () => {
+    const dom = new JSDOM(`<!DOCTYPE html><html><body>
+        <div class="mw-parser-output">
+            <div class="mw-heading mw-heading2"><h2 id="सन्दर्भ">सन्दर्भ</h2></div>
+            <div class="reflist">
+                <ol class="references">
+                    <li id="rp1"><span class="reference-text"><a href="https://rp.example.org/book">Book</a></span></li>
+                    <li id="rp2"><span class="reference-text"><a href="https://rp.example.org/book">Book</a></span></li>
+                </ol>
+            </div>
+        </div>
+    </body></html>`);
+
+    const doc = dom.window.document;
+    const savedCalls = [];
+    const pageWikitext = 'वाक्य १<ref>{{cite book|url=https://rp.example.org/book|title=Book|pages=47–49}}</ref> वाक्य २<ref>{{cite book|url=https://rp.example.org/book|title=Book|pages=54–74}}</ref>\n== सन्दर्भ ==\n{{सन्दर्भसूची}}';
+
+    const mockMw = {
+        loader: { load() {} },
+        config: {
+            get(k) {
+                if (k === 'wgPageName') return 'Rp_Modal_Test';
+                if (k === 'wgCategories') return [];
+                return null;
+            }
+        },
+        util: {
+            addCSS() {},
+            getUrl(t, params) { return '/wiki/' + t + (params ? '?' + new URLSearchParams(params).toString() : ''); }
+        },
+        notify() {},
+        Api: function () {
+            return {
+                get() {
+                    return Promise.resolve({
+                        query: {
+                            pages: [{
+                                title: 'Rp Modal Test',
+                                revisions: [{
+                                    revid: 888,
+                                    timestamp: '2026-11-27T02:00:00Z',
+                                    slots: { main: { content: pageWikitext } }
+                                }]
+                            }]
+                        }
+                    });
+                },
+                post(params) {
+                    if (params.action === 'compare') {
+                        return Promise.resolve({ compare: { body: '<tr><td>{{rp|47–49}}</td></tr>' } });
+                    }
+                    return Promise.resolve({});
+                },
+                postWithToken(tokenType, params) {
+                    savedCalls.push({ tokenType, params });
+                    return Promise.resolve({ edit: { result: 'Success' } });
+                }
+            };
+        }
+    };
+
+    await initOnPageDuplicateChecker(doc, mockMw);
+    doc.querySelector('.drm-onpage-quickfix-btn').click();
+    await new Promise((r) => setTimeout(r, 40));
+
+    const modal = doc.querySelector('.drm-quickfix-overlay');
+    const saveBtn = modal.querySelector('.drm-quickfix-save-btn');
+    const rpChk = modal.querySelector('.drm-quickfix-rp-chk');
+    assert.ok(rpChk);
+    // Without {{rp}} checked, differing page citations stay separated -> Save remains disabled
+    assert.equal(saveBtn.disabled, true);
+
+    // Toggle {{rp}} checkbox ON -> modal re-computes diff and enables Save
+    rpChk.checked = true;
+    rpChk.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(saveBtn.disabled, false);
+    assert.match(modal.querySelector('.drm-quickfix-diff').innerHTML, /\{\{rp\|47–49\}\}/);
+
+    saveBtn.click();
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(savedCalls.length, 1);
+    assert.ok(savedCalls[0].params.text.includes('{{rp|47–49}}'));
+    assert.ok(savedCalls[0].params.text.includes('{{rp|54–74}}'));
+});
+
