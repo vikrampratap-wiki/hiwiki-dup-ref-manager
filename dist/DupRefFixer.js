@@ -389,7 +389,14 @@ function isGenericRootUrl(rawUrl) {
             cleanPath === '/index.html' ||
             cleanPath === '/index.htm' ||
             cleanPath === '/index.php' ||
-            cleanPath === '/home'
+            cleanPath === '/index.aspx' ||
+            cleanPath === '/index.jsp' ||
+            cleanPath === '/default.aspx' ||
+            cleanPath === '/default.html' ||
+            cleanPath === '/default.htm' ||
+            cleanPath === '/home' ||
+            cleanPath === '/home.html' ||
+            cleanPath === '/home.htm'
         );
         return isHomePath && !uObj.search && !uObj.hash;
     } catch (e) {
@@ -731,7 +738,6 @@ function extractPrimaryTargetFromWikitext(refContent) {
         if (urlInsideField) {
             const expNorm = normalizeExternalUrl(urlInsideField[0]);
             if (expNorm) {
-                hasExplicitUrl = true;
                 if (isWikipediaUrl(expNorm)) {
                     return {
                         kind: 'none',
@@ -743,6 +749,7 @@ function extractPrimaryTargetFromWikitext(refContent) {
                     };
                 }
                 if (!isIgnoredUrl(expNorm, '')) {
+                    hasExplicitUrl = true;
                     const urlKey = normalizeUrlKey(expNorm);
                     if (urlKey) {
                         return {
@@ -956,12 +963,321 @@ function calculateSimilarityPct(a, b, minPctHint) {
 }
 
 // === Module: src/core/differentiation.js ===
-const _DIFF_PAGE_PARAMS = ['page', 'pages', 'at', 'loc', 'p', 'pp', 'पृष्ठ', 'पृ'];
-const _DIFF_CHAPTER_PARAMS = ['chapter', 'section', 'अध्याय', 'अनुभाग'];
+const _DIFF_PAGE_PARAMS = [
+    'page', 'pages', 'at', 'loc', 'p', 'pp',
+    'पृष्ठ', 'पृ', 'पृष्ठ संख्या', 'पृष्ठों', 'पेज', 'पेज़', 'पन्ना', 'पन्ने'
+];
+const _DIFF_CHAPTER_PARAMS = [
+    'chapter', 'section', 'अध्याय', 'अनुभाग', 'entry', 'article',
+    'part', 'अंश', 'भाग', 'खंड', 'खं', 'सर्ग', 'कांड', 'काण्ड', 'पर्व'
+];
+const _DIFF_VOLUME_ISSUE_PARAMS = [
+    'volume', 'vol', 'issue', 'number', 'no', 'edition', 'संस्करण', 'अंक'
+];
+const _DIFF_SPECIAL_LOC_PARAMS = [
+    'verse', 'verses', 'sheet', 'column', 'col', 'line', 'lines',
+    'para', 'paragraph', 'श्लोक', 'अनुच्छेद', 'धारा', 'दोहा', 'चौपाई',
+    'पद', 'सूक्त', 'मंत्र', 'तालिका', 'चित्र', 'परिशिष्ट', 'स्तंभ'
+];
 const _DIFF_QUOTE_PARAMS = ['quote', 'उद्धरण'];
 const _DIFF_TIME_PARAMS = ['time', 'minutes', 'समय'];
 
-const _PAGE_MENTION_RE = /(?<![A-Za-z0-9\u0900-\u097F&.])(?:pp\.?|PP\.?|Pp\.?|p\.|p(?=\s+[0-9\u0966-\u096F])|P\.|पृष्ठ\.?|पृ\.?)\s*[0-9\u0966-\u096F]+(?:[\s,–\-]+[0-9\u0966-\u096F]+)*/g;
+const _NON_LOCATOR_TEMPLATE_PARAMS = new Set([
+    'url', 'archive-url', 'archiveurl', 'title', 'trans-title', 'script-title',
+    'website', 'work', 'publisher', 'newspaper', 'journal', 'magazine',
+    'date', 'access-date', 'accessdate', 'archive-date', 'archivedate',
+    'publication-date', 'year', 'author-link', 'editor-link', 'via',
+    'isbn', 'issn', 'doi', 'pmid', 'pmc', 'jstor', 'bibcode', 'arxiv', 'oclc'
+]);
+
+const _DEVANAGARI_DIGITS_RE = /[\u0966-\u096F]/g;
+
+function _toAsciiDigits(text) {
+    return String(text || '').replace(_DEVANAGARI_DIGITS_RE, function (ch) {
+        return String(ch.charCodeAt(0) - 0x0966);
+    });
+}
+
+function _stripCommentsAndUrlNoise(text) {
+    return String(text || '')
+        .replace(/<!--[\s\S]*?-->/g, ' ')
+        .replace(/(?:https?:)?\/\/[^\s|<>"'\[\]{}]+/gi, ' ')
+        .replace(/\b10\.\d{4,9}\/[^\s|<>"'\[\]{}]+/gi, ' ')
+        .replace(/\b(?:isbn|issn)(?:-1[03])?\s*[:.\u0970]?\s*(?:97[89][\s–-]?)?(?:\d[\s–-]?){7,13}[\dXx]\b/gi, ' ');
+}
+
+// Strip non-locator template parameter values (titles, dates, URLs) so prose range checks ignore "1947-50" inside |title=
+function _stripNonLocatorTemplateParamValues(wikitext) {
+    const s = String(wikitext || '');
+    if (s.indexOf('{{') === -1) return s;
+
+    const out = [];
+    let tplDepth = 0;
+    let linkDepth = 0;
+    let inComment = false;
+    let activeParam = null;
+    let copyFrom = 0;
+
+    for (let i = 0; i < s.length; ) {
+        if (inComment) {
+            if (s.startsWith('-->', i)) {
+                inComment = false;
+                i += 3;
+            } else {
+                i++;
+            }
+            continue;
+        }
+        if (s.startsWith('<!--', i)) {
+            inComment = true;
+            i += 4;
+            continue;
+        }
+        if (s.startsWith('{{', i)) {
+            tplDepth++;
+            i += 2;
+            continue;
+        }
+        if (s.startsWith('}}', i)) {
+            if (activeParam && tplDepth - 1 < activeParam.paramPipeDepth) {
+                if (!activeParam.readingName && _NON_LOCATOR_TEMPLATE_PARAMS.has(activeParam.paramName)) {
+                    out.push(s.slice(copyFrom, activeParam.valStart));
+                    out.push(' ');
+                    copyFrom = i;
+                }
+                activeParam = null;
+            }
+            if (tplDepth > 0) tplDepth--;
+            i += 2;
+            continue;
+        }
+        if (s.startsWith('[[', i)) {
+            linkDepth++;
+            i += 2;
+            continue;
+        }
+        if (s.startsWith(']]', i)) {
+            if (linkDepth > 0) linkDepth--;
+            i += 2;
+            continue;
+        }
+        const ch = s.charAt(i);
+        if (ch === '|' && tplDepth > 0 && linkDepth === 0) {
+            if (activeParam && tplDepth <= activeParam.paramPipeDepth) {
+                if (!activeParam.readingName && _NON_LOCATOR_TEMPLATE_PARAMS.has(activeParam.paramName)) {
+                    out.push(s.slice(copyFrom, activeParam.valStart));
+                    out.push(' ');
+                    copyFrom = i;
+                }
+                activeParam = null;
+            }
+            if (!activeParam) {
+                activeParam = {
+                    paramPipeDepth: tplDepth,
+                    readingName: true,
+                    nameBuf: '',
+                    paramName: '',
+                    valStart: -1
+                };
+            }
+            i++;
+            continue;
+        }
+        if (ch === '=' && activeParam && activeParam.readingName && tplDepth === activeParam.paramPipeDepth && linkDepth === 0) {
+            activeParam.paramName = activeParam.nameBuf.trim().toLowerCase();
+            activeParam.readingName = false;
+            activeParam.valStart = i + 1;
+            i++;
+            continue;
+        }
+        if (activeParam && activeParam.readingName && tplDepth === activeParam.paramPipeDepth && linkDepth === 0) {
+            activeParam.nameBuf += ch;
+        }
+        i++;
+    }
+
+    if (activeParam && !activeParam.readingName && _NON_LOCATOR_TEMPLATE_PARAMS.has(activeParam.paramName)) {
+        out.push(s.slice(copyFrom, activeParam.valStart));
+        out.push(' ');
+    } else {
+        out.push(s.slice(copyFrom));
+    }
+
+    return out.join('');
+}
+
+const _PAGE_PREFIX_KW =
+    '(?:' +
+        'pp[.\u0970]?|PP[.\u0970]?|Pp[.\u0970]?|' +
+        'pgs?\\.?|pages?(?:\\s+no\\.?)?|p\\.?\\s*no\\.?|' +
+        'p\\.(?=\\s*[:\\-]?\\s*[0-9\\u0966-\\u096F]|\\s+[A-Za-z][0-9\\u0966-\\u096F]|\\s+(?:[ivx]{1,6}|[ivxlcdm]{2,7})(?=$|[\\s,;–—\\-/।)\\]]|\\s+(?:से|to|तक)))|' +
+        'p(?=\\s+[0-9\\u0966-\\u096F])|' +
+        'P\\.(?=\\s*[:\\-]?\\s*[0-9\\u0966-\\u096F])|' +
+        'पृष्ठ(?:ों)?|' +
+        'पृष्ठ\\s*(?:सं[.\u0970]?|संख्या|क्र[.\u0970]?|क्रमांक)?[.\u0970]?|' +
+        'पृ[.\u0970]?(?:\\s*(?:सं[.\u0970]?|संख्या|क्र[.\u0970]?|क्रमांक)[.\u0970]?)?|' +
+        'पे(?:ज़|ज)\\s*(?:सं[.\u0970]?|संख्या|नं[.\u0970]?|नंबर)?[.\u0970]?|' +
+        'पन्नों|पन्ने|पन्ना' +
+    ')';
+
+const _PAGE_NUM_TOKEN =
+    '(?:' +
+        '[A-Za-z]?[0-9\\u0966-\\u096F]+[A-Za-z\\u0900-\\u097F]?|' +
+        '(?:[ivx]{1,6}|[ivxlcdm]{2,7})(?=$|[\\s,;–—\\-/।)\\]]|\\s+(?:से|to|तक))' +
+    ')';
+
+const _PAGE_RANGE_SEP = '(?:[\\s,–—\\-/]+|\\s+(?:से\\s+लेकर|से|to|तथा|और|एवं|and)\\s+)';
+
+const _PAGE_PREFIX_RE = new RegExp(
+    '(?<![A-Za-z0-9\\u0900-\\u097F&.])' +
+    _PAGE_PREFIX_KW +
+    '(?:\\s*[:\\-]\\s*|\\s*)' +
+    _PAGE_NUM_TOKEN +
+    '(?:' + _PAGE_RANGE_SEP + _PAGE_NUM_TOKEN + ')*' +
+    '(?:\\s+तक)?',
+    'g'
+);
+
+const _PAGE_SUFFIX_RE = new RegExp(
+    '(?<![A-Za-z0-9\\u0900-\\u097F.\\-])' +
+    '[0-9\\u0966-\\u096F]+' +
+    '(?:' + _PAGE_RANGE_SEP + '[0-9\\u0966-\\u096F]+)*' +
+    '(?:वें|वाँ|वां|th|st|nd|rd)?' +
+    '\\s*(?:पृष्ठ(?:ों)?|पृ[.\u0970]?|पे(?:ज़|ज)|पन्नों|पन्ने|पन्ना|pages?)' +
+    '(?=$|[\\s.,;:\'"()\\[\\]।])' +
+    '(?:\\s+तक)?',
+    'g'
+);
+
+const _UNLABELED_HINDI_RANGE_RE =
+    /(?<![A-Za-z0-9\u0900-\u097F.\-])([0-9\u0966-\u096F]{1,4})\s+(?:से\s+लेकर|से)\s+([0-9\u0966-\u096F]{1,4})(\s+तक)?(?=$|[\s.,;:'"()\[\]।])/g;
+
+const _TRAILING_DASH_RANGE_RE =
+    /(?:^|[,;(।\s])([0-9\u0966-\u096F]{1,4})\s*[–—\-]\s*([0-9\u0966-\u096F]{1,4})(\s+तक)?(?=\s*[)\].,;।\s]*$)/g;
+
+const _STRUCTURAL_LOCATOR_RE = new RegExp(
+    '(?<![A-Za-z0-9\\u0900-\\u097F&.])(' +
+        'भाग|खंड|खं[.\u0970]?|अध्याय|अनुभाग|अंक|सर्ग|कांड|काण्ड|पर्व|श्लोक|दोहा|चौपाई|पद|सूत्र|मंत्र|अनुच्छेद|धारा|तालिका|चित्र|परिशिष्ट|स्तंभ|संस्करण|' +
+        'volumes?|vol\\.?|issues?|chapters?|chap\\.?|ch\\.?|sections?|sec\\.?|articles?|art\\.?|paragraphs?|para\\.?|figures?|fig\\.?|tables?|col\\.?|verses?|parts?|pt\\.?|editions?|ed\\.' +
+    ')(?:\\s*[:\\-]\\s*|\\s+)' +
+    '([0-9\\u0966-\\u096F]+(?:[A-Za-z\\u0900-\\u097F]?)(?:(?:' + _PAGE_RANGE_SEP + ')[0-9\\u0966-\\u096F]+)*|(?:[ivx]{1,6}|[ivxlcdm]{2,7})(?=$|[\\s,;–—\\-/।)\\]]|\\s+(?:से|to|तक)))',
+    'gi'
+);
+
+function _isLikelyYearPair(aStr, bStr) {
+    const a = parseInt(_toAsciiDigits(aStr), 10);
+    const b = parseInt(_toAsciiDigits(bStr), 10);
+    return a >= 1800 && a <= 2099 && b >= 1800 && b <= 2099 && _toAsciiDigits(aStr).length === 4 && _toAsciiDigits(bStr).length === 4;
+}
+
+function _canonicalizePageExpr(expr) {
+    let s = _toAsciiDigits(expr).toLowerCase();
+    // Strip page keywords (prefix & suffix) and ordinal markers to canonicalize ranges cleanly
+    s = s.replace(
+        /\b(?:pp|pgs?|pages?|p\s*no|page\s*no|p)\b[.\u0970]?/gi,
+        ' '
+    );
+    s = s.replace(
+        /(?:^|[\s,(])(?:पृष्ठ(?:ों)?|पृ|पे(?:ज़|ज)|पन्नों|पन्ने|पन्ना|संख्या|सं|क्रमांक|क्र|नं|नंबर)[.\u0970]?(?=$|[\s:.,;\u0970)\-0-9])/g,
+        ' '
+    );
+    s = s.replace(/(\d)(?:वें|वाँ|वां|th|st|nd|rd)(?=$|[\s.,;:'"()\[\]।])/gi, '$1');
+    s = s.replace(/[:.\u0970]+/g, ' ');
+    s = s.replace(/\s+(?:से\s+लेकर|से|to|तथा|और|एवं|and)\s+/gi, '-');
+    s = s.replace(/\s*[–—\-]\s*/g, '-');
+    s = s.replace(/\s+तक(?=$|[\s.,;:'"()\[\]।])/g, '');
+    s = s.replace(/\s*,\s*/g, ',');
+    s = s.replace(/\s+/g, ' ').trim();
+    return s;
+}
+
+function _overlapsAnySpan(start, end, spans) {
+    for (let i = 0; i < spans.length; i++) {
+        if (start < spans[i].end && end > spans[i].start) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function _scanPageMentionsWithSpans(text) {
+    const matches = [];
+    if (!text || typeof text !== 'string') return matches;
+
+    const cleaned = _stripCommentsAndUrlNoise(text);
+
+    _PAGE_PREFIX_RE.lastIndex = 0;
+    let m;
+    while ((m = _PAGE_PREFIX_RE.exec(cleaned)) !== null) {
+        const val = m[0].replace(/[\s,–—\-]+$/, '').trim();
+        if (val) {
+            matches.push({ start: m.index, end: m.index + m[0].length, raw: val });
+        }
+    }
+
+    _PAGE_SUFFIX_RE.lastIndex = 0;
+    while ((m = _PAGE_SUFFIX_RE.exec(cleaned)) !== null) {
+        if (_overlapsAnySpan(m.index, m.index + m[0].length, matches)) {
+            continue;
+        }
+        const val = m[0].replace(/[\s,–—\-]+$/, '').trim();
+        if (val) {
+            matches.push({ start: m.index, end: m.index + m[0].length, raw: val });
+        }
+    }
+
+    matches.sort(function (a, b) {
+        return a.start - b.start;
+    });
+    return matches;
+}
+
+function _extractUnlabeledRangeMentions(text, excludeSpans) {
+    const ranges = [];
+    if (!text || typeof text !== 'string') return ranges;
+
+    const stripped = _stripCommentsAndUrlNoise(_stripNonLocatorTemplateParamValues(text));
+    const spans = Array.isArray(excludeSpans) ? excludeSpans : [];
+
+    _UNLABELED_HINDI_RANGE_RE.lastIndex = 0;
+    let m;
+    while ((m = _UNLABELED_HINDI_RANGE_RE.exec(stripped)) !== null) {
+        const endPos = m.index + m[0].length;
+        if (_overlapsAnySpan(m.index, endPos, spans)) continue;
+        if (!m[3] && _isLikelyYearPair(m[1], m[2])) continue;
+        ranges.push(_toAsciiDigits(m[1]) + '-' + _toAsciiDigits(m[2]));
+    }
+
+    _TRAILING_DASH_RANGE_RE.lastIndex = 0;
+    while ((m = _TRAILING_DASH_RANGE_RE.exec(stripped)) !== null) {
+        const endPos = m.index + m[0].length;
+        if (_overlapsAnySpan(m.index, endPos, spans)) continue;
+        if (!m[3] && _isLikelyYearPair(m[1], m[2])) continue;
+        const norm = _toAsciiDigits(m[1]) + '-' + _toAsciiDigits(m[2]);
+        if (ranges.indexOf(norm) === -1) {
+            ranges.push(norm);
+        }
+    }
+
+    return ranges;
+}
+
+function _extractStructuralLocators(text) {
+    const found = [];
+    if (!text || typeof text !== 'string') return found;
+
+    const stripped = _stripCommentsAndUrlNoise(_stripNonLocatorTemplateParamValues(text));
+    _STRUCTURAL_LOCATOR_RE.lastIndex = 0;
+    let m;
+    while ((m = _STRUCTURAL_LOCATOR_RE.exec(stripped)) !== null) {
+        const kw = m[1].replace(/[.\u0970]+$/, '').toLowerCase();
+        const val = _canonicalizePageExpr(m[2]);
+        if (kw && val) {
+            found.push(kw + ':' + val);
+        }
+    }
+    return found;
+}
 
 function extractBalancedParamValue(wikitext, paramNames) {
     const results = [];
@@ -1119,18 +1435,10 @@ function extractBalancedParamValue(wikitext, paramNames) {
 }
 
 function extractPageMentionsUnicode(text) {
-    const mentions = [];
-    if (!text || typeof text !== 'string') return mentions;
-
-    _PAGE_MENTION_RE.lastIndex = 0;
-    let m;
-    while ((m = _PAGE_MENTION_RE.exec(text)) !== null) {
-        const cleaned = m[0].replace(/[\s,–\-]+$/, '').trim();
-        if (cleaned) {
-            mentions.push(cleaned);
-        }
-    }
-    return mentions;
+    const spans = _scanPageMentionsWithSpans(text);
+    return spans.map(function (s) {
+        return s.raw;
+    });
 }
 
 function extractDifferentiatingParams(refContent) {
@@ -1139,12 +1447,29 @@ function extractDifferentiatingParams(refContent) {
 
     const pageVals = extractBalancedParamValue(refContent, _DIFF_PAGE_PARAMS);
     if (pageVals.length > 0) {
-        diffs.push('page:' + pageVals.join(',').replace(/\s+/g, ' ').trim().toLowerCase());
+        const canonPageVals = pageVals.map(function (v) {
+            // Preserve nested template/wikilink markup verbatim while normalizing plain numeric ranges
+            if (v.indexOf('{{') !== -1 || v.indexOf('[[') !== -1) {
+                return v.replace(/\s+/g, ' ').trim().toLowerCase();
+            }
+            return _canonicalizePageExpr(v);
+        });
+        diffs.push('page:' + canonPageVals.join(','));
     }
 
     const chapVals = extractBalancedParamValue(refContent, _DIFF_CHAPTER_PARAMS);
     if (chapVals.length > 0) {
         diffs.push('chapter:' + chapVals.join(',').replace(/\s+/g, ' ').trim().toLowerCase());
+    }
+
+    const volVals = extractBalancedParamValue(refContent, _DIFF_VOLUME_ISSUE_PARAMS);
+    if (volVals.length > 0) {
+        diffs.push('vol:' + volVals.join(',').replace(/\s+/g, ' ').trim().toLowerCase());
+    }
+
+    const specLocVals = extractBalancedParamValue(refContent, _DIFF_SPECIAL_LOC_PARAMS);
+    if (specLocVals.length > 0) {
+        diffs.push('loc:' + specLocVals.join(',').replace(/\s+/g, ' ').trim().toLowerCase());
     }
 
     const quoteVals = extractBalancedParamValue(refContent, _DIFF_QUOTE_PARAMS);
@@ -1158,10 +1483,31 @@ function extractDifferentiatingParams(refContent) {
     }
 
     const uncommentedRef = refContent.replace(/<!--[\s\S]*?-->/g, ' ');
+    const proseInput = _stripNonLocatorTemplateParamValues(uncommentedRef);
 
-    const plainPages = extractPageMentionsUnicode(uncommentedRef);
-    if (plainPages.length > 0) {
-        diffs.push('plainpage:' + plainPages.join(',').replace(/\s+/g, '').toLowerCase());
+    const pageSpans = _scanPageMentionsWithSpans(proseInput);
+    const unlabeledRanges = _extractUnlabeledRangeMentions(uncommentedRef, pageSpans);
+    const canonPlainPages = [];
+
+    for (let i = 0; i < pageSpans.length; i++) {
+        const c = _canonicalizePageExpr(pageSpans[i].raw);
+        if (c && canonPlainPages.indexOf(c) === -1) {
+            canonPlainPages.push(c);
+        }
+    }
+    for (let i = 0; i < unlabeledRanges.length; i++) {
+        if (canonPlainPages.indexOf(unlabeledRanges[i]) === -1) {
+            canonPlainPages.push(unlabeledRanges[i]);
+        }
+    }
+
+    if (canonPlainPages.length > 0) {
+        diffs.push('plainpage:' + canonPlainPages.join(','));
+    }
+
+    const structLocs = _extractStructuralLocators(uncommentedRef);
+    if (structLocs.length > 0) {
+        diffs.push('struct:' + structLocs.join(','));
     }
 
     const lowerRef = uncommentedRef.toLowerCase();
@@ -1186,11 +1532,11 @@ function isShorthandBackRef(text) {
     if (!text || typeof text !== 'string') return true;
     const trimmed = text.trim();
     if (!trimmed) return true;
-    if (/https?:\/\/|\{\{|\[\[/.test(trimmed) || trimmed.length > 80) {
+    if (/https?:\/\/|\{\{|\[\[/.test(trimmed) || trimmed.length > 100) {
         return false;
     }
 
-    // Linear-time O(n) prefix + locator validation (ReDoS-safe, supports parenthesized locators)
+    // Linear-time O(n) prefix + locator validation (ReDoS-safe, supports parenthesized and Hindi prose locators)
     const prefixMatch = trimmed.match(
         /^[\s.,;:'"(\[।]*(ibid|op\.?\s*cit|loc\.?\s*cit|idem|वही|तदेव|पूर्वोक्त|उपर्युक्त)(?=$|[\s.,;:'"()\[\]।])/i
     );
@@ -1211,15 +1557,22 @@ function isShorthandBackRef(text) {
 
     while (pos < rLen) {
         const sub = rest.slice(pos);
-        const punctMatch = sub.match(/^[\s.,;:'"()\[\]।–\-]+/);
+        const punctMatch = sub.match(/^[\s.,;:'"()\[\]।\u0970–—\-/]+/);
         if (punctMatch) {
             pos += punctMatch[0].length;
             continue;
         }
-        const pageWordMatch = sub.match(/^(?:pages?|pp?|पृष्ठ|पृ)(?=$|[\s.,;:'"()\[\]।–\-0-9\u0966-\u096F])/i);
+        const pageWordMatch = sub.match(
+            /^(?:pages?|pgs?|pp?|no|पृष्ठ(?:ों)?|पृ|पे(?:ज़|ज)|पन्नों|पन्ने|पन्ना|संख्या|सं|क्रमांक|क्र|नं|भाग|खंड|अध्याय|अनुच्छेद|धारा|श्लोक)(?=$|[\s.,;:'"()\[\]।\u0970–—\-0-9\u0966-\u096F])/i
+        );
         if (pageWordMatch) {
             sawPageWord = true;
             pos += pageWordMatch[0].length;
+            continue;
+        }
+        const connMatch = sub.match(/^(?:से\s+लेकर|से|तक|तथा|और|एवं|to|and)(?=$|[\s.,;:'"()\[\]।\u0970–—\-0-9\u0966-\u096F])/i);
+        if (connMatch) {
+            pos += connMatch[0].length;
             continue;
         }
         const digitMatch = sub.match(/^[0-9\u0966-\u096F]+/);
@@ -1227,6 +1580,14 @@ function isShorthandBackRef(text) {
             sawDigit = true;
             pos += digitMatch[0].length;
             continue;
+        }
+        if (sawPageWord) {
+            const romanMatch = sub.match(/^(?:[ivx]{1,6}|[ivxlcdm]{2,7})(?=$|[\s.,;:'"()\[\]।–—\-])/i);
+            if (romanMatch) {
+                sawDigit = true;
+                pos += romanMatch[0].length;
+                continue;
+            }
         }
         return false;
     }
@@ -1250,6 +1611,58 @@ function _extractQuotedSegments(text) {
     return matches.join('||');
 }
 
+function extractDomDifferentiatingKey(targetKeyOrUrl, refObj) {
+    if (!refObj) return '';
+    const text = String(refObj.text || '');
+    const diffs = [];
+
+    const lowerTarget = String(targetKeyOrUrl || '').toLowerCase();
+    let isVideo = false;
+    for (let v = 0; v < VIDEO_HOSTS.length; v++) {
+        if (lowerTarget.indexOf(VIDEO_HOSTS[v]) !== -1) {
+            isVideo = true;
+            break;
+        }
+    }
+    if (isVideo) {
+        const vidTime = text.match(/\b\d{1,2}:\d{2}(?:[–\-]\d{1,2}:\d{2})?\b/g);
+        if (vidTime) {
+            diffs.push('vidtime:' + vidTime.join(','));
+        }
+    }
+
+    if (Array.isArray(refObj.quotes) && refObj.quotes.length > 0) {
+        const qt = refObj.quotes.map(function (q) { return String(q).trim().toLowerCase(); }).filter(Boolean).join('||');
+        if (qt) diffs.push('q:' + qt);
+    }
+
+    const quotedTitles = _extractQuotedSegments(text);
+    if (quotedTitles) {
+        diffs.push('quoted:' + quotedTitles);
+    }
+
+    const pageSpans = _scanPageMentionsWithSpans(text);
+    const unlabeledRanges = _extractUnlabeledRangeMentions(text, pageSpans);
+    const canonPages = [];
+    for (let i = 0; i < pageSpans.length; i++) {
+        const c = _canonicalizePageExpr(pageSpans[i].raw);
+        if (c && canonPages.indexOf(c) === -1) canonPages.push(c);
+    }
+    for (let i = 0; i < unlabeledRanges.length; i++) {
+        if (canonPages.indexOf(unlabeledRanges[i]) === -1) canonPages.push(unlabeledRanges[i]);
+    }
+    if (canonPages.length > 0) {
+        diffs.push('plainpage:' + canonPages.join(','));
+    }
+
+    const structLocs = _extractStructuralLocators(text);
+    if (structLocs.length > 0) {
+        diffs.push('struct:' + structLocs.join(','));
+    }
+
+    return diffs.join('||');
+}
+
 function areIntentionallyDifferentCitations(targetKey, refs) {
     if (!Array.isArray(refs) || refs.length < 2) return false;
 
@@ -1267,7 +1680,7 @@ function areIntentionallyDifferentCitations(targetKey, refs) {
             const matches = String(ref.text || '').match(timePattern);
             return matches ? matches.join('||') : '';
         });
-        if (timeSets.every(function (t) { return t !== ''; }) && new Set(timeSets).size > 1) {
+        if (timeSets.some(function (t) { return t !== ''; }) && new Set(timeSets).size > 1) {
             return true;
         }
     }
@@ -1276,22 +1689,39 @@ function areIntentionallyDifferentCitations(targetKey, refs) {
         if (!Array.isArray(ref.quotes) || ref.quotes.length === 0) return '';
         return ref.quotes.map(function (q) { return String(q).trim().toLowerCase(); }).filter(Boolean).join('||');
     });
-    if (explicitQuotes.every(function (t) { return t !== ''; }) && new Set(explicitQuotes).size > 1) {
+    if (explicitQuotes.some(function (t) { return t !== ''; }) && new Set(explicitQuotes).size > 1) {
         return true;
     }
 
     const quotedTitles = refs.map(function (ref) {
         return _extractQuotedSegments(String(ref.text || ''));
     });
-    if (quotedTitles.every(function (t) { return t !== ''; }) && new Set(quotedTitles).size > 1) {
+    if (quotedTitles.some(function (t) { return t !== ''; }) && new Set(quotedTitles).size > 1) {
         return true;
     }
 
     const pageRefs = refs.map(function (ref) {
-        const mentions = extractPageMentionsUnicode(String(ref.text || ''));
-        return mentions.map(function (s) { return s.replace(/\s+/g, '').toLowerCase(); }).join('||');
+        const text = String(ref.text || '');
+        const spans = _scanPageMentionsWithSpans(text);
+        const unlabeled = _extractUnlabeledRangeMentions(text, spans);
+        const canon = [];
+        for (let i = 0; i < spans.length; i++) {
+            const c = _canonicalizePageExpr(spans[i].raw);
+            if (c && canon.indexOf(c) === -1) canon.push(c);
+        }
+        for (let i = 0; i < unlabeled.length; i++) {
+            if (canon.indexOf(unlabeled[i]) === -1) canon.push(unlabeled[i]);
+        }
+        return canon.join('||');
     });
-    if (pageRefs.every(function (p) { return p !== ''; }) && new Set(pageRefs).size > 1) {
+    if (pageRefs.some(function (p) { return p !== ''; }) && new Set(pageRefs).size > 1) {
+        return true;
+    }
+
+    const structRefs = refs.map(function (ref) {
+        return _extractStructuralLocators(String(ref.text || '')).join('||');
+    });
+    if (structRefs.some(function (s) { return s !== ''; }) && new Set(structRefs).size > 1) {
         return true;
     }
 
@@ -1935,6 +2365,56 @@ function _normalizeRefContentForExactMatch(content) {
     return out;
 }
 
+function _buildConflictedNameSet(fullCandidateTokens) {
+    const byKey = Object.create(null);
+    const conflicted = new Set();
+
+    for (let i = 0; i < fullCandidateTokens.length; i++) {
+        const tk = fullCandidateTokens[i];
+        if (tk.isSelfClosing || tk.isInsideLDR || !tk.name || tk.follow || tk.extends) continue;
+        const key = (tk.group || '') + '::' + tk.name;
+        if (!byKey[key]) {
+            byKey[key] = tk;
+        } else {
+            const first = byKey[key];
+            const sameExact = first.normContent === tk.normContent &&
+                ((!first.targetKey && !tk.targetKey) || _targetsMatchForClustering(first, tk));
+            const sameTargetAndDiff = _targetsMatchForClustering(first, tk) && first.diffKey === tk.diffKey;
+            if (!sameExact && !sameTargetAndDiff) {
+                conflicted.add(key);
+            }
+        }
+    }
+
+    return conflicted;
+}
+
+function _scoreRefQuality(refObj) {
+    const raw = String(refObj && refObj.content || '');
+    const uncommented = raw.replace(/<!--[\s\S]*?-->/g, ' ').trim();
+    let score = Math.min(uncommented.length, 5000);
+
+    if (/\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:cite[\s_a-z]*|citation|उद्धरण|सन्दर्भ|वेब\s+सन्दर्भ|पुस्तक\s+सन्दर्भ|समाचार\s+सन्दर्भ)(?=[|\s}])/i.test(uncommented)) {
+        score += 10000;
+    }
+    if (/\|\s*archive-?url\s*=\s*[^|}\s]+/i.test(uncommented) || /\{\{\s*webarchive\b/i.test(uncommented)) {
+        score += 1000;
+    }
+    const metaFields = [
+        /\|\s*title\s*=\s*[^|}\s]+/i,
+        /\|\s*(?:author\d*|last\d*)\s*=\s*[^|}\s]+/i,
+        /\|\s*(?:date|year)\s*=\s*[^|}\s]+/i,
+        /\|\s*(?:doi|isbn|pmid|pmc|jstor|arxiv)\s*=\s*[^|}\s]+/i,
+        /\|\s*(?:publisher|work|website|newspaper|journal)\s*=\s*[^|}\s]+/i
+    ];
+    for (let i = 0; i < metaFields.length; i++) {
+        if (metaFields[i].test(uncommented)) {
+            score += 100;
+        }
+    }
+    return score;
+}
+
 function _hasUnresolvedDuplicateRefs(wikitext) {
     const ignored = getIgnoredRanges(wikitext);
     const ldr = getLdrRanges(wikitext, ignored);
@@ -2105,6 +2585,12 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
         }
     }
 
+    const conflictedNamesSet = _buildConflictedNameSet(
+        refTokens.filter(function (t) {
+            return !t.isSelfClosing && !t.isInsideLDR && !t.follow && !t.extends && t.content && t.content.length > 0;
+        })
+    );
+
     const replacementsMap = new Map();
     const renamedOldNamesMap = Object.create(null);
     const nameCounter = { val: 0 };
@@ -2115,11 +2601,12 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
         const cluster = clusters[c];
         const clusterGroup = cluster[0].group || '';
 
-        // 2-pass canonical name selection: prefer valid non-integer name, else generate
+        // 2-pass canonical name selection: prefer valid non-integer non-conflicted name, else generate
         let chosenName = '';
         for (let m = 0; m < cluster.length; m++) {
-            if (isValidRefName(cluster[m].name)) {
-                chosenName = cluster[m].name;
+            const candName = cluster[m].name;
+            if (isValidRefName(candName) && !conflictedNamesSet.has(clusterGroup + '::' + candName)) {
+                chosenName = candName;
                 break;
             }
         }
@@ -2127,19 +2614,22 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
             chosenName = generateRefNameFromTarget(cluster[0].targetKey, usedNamesExact, nameCounter);
         }
 
-        // Pass 2: record all distinct old names in the same group (case-sensitive!)
+        // Pass 2: record all distinct non-conflicted old names in the same group (case-sensitive!)
         for (let m = 0; m < cluster.length; m++) {
             const oldName = cluster[m].name;
-            if (oldName && oldName !== chosenName) {
+            if (oldName && oldName !== chosenName && !conflictedNamesSet.has(clusterGroup + '::' + oldName)) {
                 const oldKey = clusterGroup + '::' + oldName;
                 renamedOldNamesMap[oldKey] = chosenName;
             }
         }
 
         let bestRef = cluster[0];
+        let bestScore = _scoreRefQuality(bestRef);
         for (let b = 1; b < cluster.length; b++) {
-            if (cluster[b].content.length > bestRef.content.length) {
+            const candScore = _scoreRefQuality(cluster[b]);
+            if (candScore > bestScore) {
                 bestRef = cluster[b];
+                bestScore = candScore;
             }
         }
 
@@ -3127,18 +3617,25 @@ function extractDuplicatesFromDOM(rootDoc, minSimilarityPct) {
                 quotes: quotes
             };
 
-            if (targetMap.has(target.key)) {
-                targetMap.get(target.key).refs.push(refObj);
+            const diffKey = extractDomDifferentiatingKey(target.url || target.key, refObj);
+            const bucketKey = target.key + '::' + diffKey;
+
+            if (targetMap.has(bucketKey)) {
+                targetMap.get(bucketKey).refs.push(refObj);
             } else {
-                targetMap.set(target.key, {
+                targetMap.set(bucketKey, {
+                    targetKey: target.key,
+                    bucketKey: bucketKey,
                     target: target,
                     refs: [refObj]
                 });
             }
         }
 
-        targetMap.forEach(function (entry, targetKey) {
-            if (entry.refs.length < 2 || seenKeysInList.has(targetKey)) return;
+        targetMap.forEach(function (entry) {
+            const targetKey = entry.targetKey;
+            const bucketKey = entry.bucketKey;
+            if (entry.refs.length < 2 || seenKeysInList.has(bucketKey)) return;
 
             const requiredSim = entry.target.isGenericRoot ? Math.max(minSim, 80) : minSim;
             const clusters = _clusterBucketRefs(entry.refs, requiredSim);
@@ -3179,7 +3676,7 @@ function extractDuplicatesFromDOM(rootDoc, minSimilarityPct) {
                     return base;
                 });
 
-                seenKeysInList.add(targetKey);
+                seenKeysInList.add(bucketKey);
                 duplicates.push({
                     key: targetKey,
                     kind: entry.target.kind,
@@ -4942,8 +5439,9 @@ function initUnifiedDupRefUI(initialMode, env) {
                     for (let rIdx = 0; rIdx < uniqueRefs.length; rIdx++) {
                         const target = extractPrimaryTargetFromWikitext(uniqueRefs[rIdx]);
                         if (target && target.key) {
-                            targetFreq[target.key] = (targetFreq[target.key] || 0) + 1;
-                            if (targetFreq[target.key] >= 2) {
+                            const freqKey = target.key + '::' + extractDifferentiatingParams(uniqueRefs[rIdx]);
+                            targetFreq[freqKey] = (targetFreq[freqKey] || 0) + 1;
+                            if (targetFreq[freqKey] >= 2) {
                                 hasRepeatedTarget = true;
                                 break;
                             }

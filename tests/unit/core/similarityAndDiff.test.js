@@ -145,3 +145,54 @@ test('Tier 5: extractBalancedParamValue and extractDifferentiatingParams ignore 
     const tableInput = '{| class="wikitable" | cell |} {{cite web|url=https://example.com/tbl|pages=3}}';
     assert.deepEqual(extractBalancedParamValue(tableInput, ['pages']), ['3']);
 });
+
+test('Proactive v6.1: handles Hindi prose page ranges (47 से 49 पृष्ठ तक, 49 से 52, 54 से 74 पृष्ठ तक), पृ॰, and structural locators', () => {
+    assert.deepEqual(extractPageMentionsUnicode('शर्मा (2020), 47 से 49 पृष्ठ तक'), ['47 से 49 पृष्ठ तक']);
+    assert.deepEqual(extractPageMentionsUnicode('शर्मा (2020), 54 से 74 पृष्ठ तक संदर्भित'), ['54 से 74 पृष्ठ तक']);
+    assert.deepEqual(extractPageMentionsUnicode('पृ॰ १२'), ['पृ॰ १२']);
+    assert.deepEqual(extractPageMentionsUnicode('पृष्ठ संख्या ४७ से लेकर ४९ तक'), ['पृष्ठ संख्या ४७ से लेकर ४९ तक']);
+    assert.deepEqual(extractPageMentionsUnicode('Smith, pp. iv–x, p. A4–A7'), ['pp. iv–x', 'p. A4–A7']);
+    assert.deepEqual(extractPageMentionsUnicode('See https://example.com/p.12/47-49 for details'), []);
+
+    const r1 = extractDifferentiatingParams('शर्मा, [https://example.com/bk पुस्तक], 47 से 49 पृष्ठ तक');
+    const r2 = extractDifferentiatingParams('शर्मा, [https://example.com/bk पुस्तक], 49 से 52');
+    const r3 = extractDifferentiatingParams('शर्मा, [https://example.com/bk पुस्तक], 54 से 74 पृष्ठ तक');
+    assert.notEqual(r1, '');
+    assert.notEqual(r2, '');
+    assert.notEqual(r3, '');
+    assert.equal(new Set([r1, r2, r3]).size, 3);
+
+    // Same page written with Hindi prose prefix vs suffix aligns cleanly
+    const pPrefix = extractDifferentiatingParams('शर्मा, [https://example.com/bk पुस्तक], पृष्ठ 47 से 49 तक');
+    assert.equal(pPrefix, r1);
+
+    // |title= with year range must NOT prevent bare-URL merge
+    assert.equal(
+        extractDifferentiatingParams('{{cite web|url=https://example.com/a|title=India 1947-50 Policy}}'),
+        ''
+    );
+
+    // Hindi structural & legal/scriptural locators and template volume/issue params
+    assert.notEqual(
+        extractDifferentiatingParams('{{cite book|isbn=9788112345678|volume=1}}'),
+        extractDifferentiatingParams('{{cite book|isbn=9788112345678|volume=2}}')
+    );
+    assert.notEqual(
+        extractDifferentiatingParams('[https://example.com/law संविधान], अनुच्छेद 14'),
+        extractDifferentiatingParams('[https://example.com/law संविधान], अनुच्छेद 21')
+    );
+
+    // Shorthand back-refs with Hindi prose ranges & Roman pages
+    assert.equal(isShorthandBackRef('वही, 47 से 49 पृष्ठ तक'), true);
+    assert.equal(isShorthandBackRef('Ibid., pp. iv–x'), true);
+
+    // Mixed partial page clusters in areIntentionallyDifferentCitations (no every() blindspot)
+    assert.equal(
+        areIntentionallyDifferentCitations('https://example.com/bk', [
+            { text: 'पुस्तक' },
+            { text: 'पुस्तक, 47 से 49 पृष्ठ तक' },
+            { text: 'पुस्तक, 54 से 74 पृष्ठ तक' }
+        ]),
+        true
+    );
+});

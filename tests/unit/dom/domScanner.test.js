@@ -242,3 +242,31 @@ test('Tier 5: extractDuplicatesFromDOM is immune to pipes inside <a> link text a
     assert.deepEqual(dups[0].refs.map((r) => r.id), ['m1', 'm2']);
 });
 
+test('Proactive v6.1: DOM scanner partitions by Hindi ranges (47 से 49 पृष्ठ तक / 49 से 52 / 54 से 74 पृष्ठ तक), पृ॰, and isolates mixed duplicates cleanly', () => {
+    const doc = makeDoc(`
+        <ol class="references">
+            <li id="np"><span class="reference-text"><a href="https://book.example.org/x">पुस्तक</a></span></li>
+            <li id="r1"><span class="reference-text"><a href="https://book.example.org/x">पुस्तक</a>, 47 से 49 पृष्ठ तक</span></li>
+            <li id="r2"><span class="reference-text"><a href="https://book.example.org/x">पुस्तक</a>, 49 से 52</span></li>
+            <li id="r3"><span class="reference-text"><a href="https://book.example.org/x">पुस्तक</a>, 54 से 74 पृष्ठ तक</span></li>
+            <li id="cs1"><span class="reference-text"><a href="https://book.example.org/y">ग्रंथ</a>, पृ॰ १२</span></li>
+            <li id="cs2"><span class="reference-text"><a href="https://book.example.org/y">ग्रंथ</a>, पृ॰ १५</span></li>
+            <li id="g1"><span class="reference-text"><a href="https://book.example.org/z">इतिहास</a>, पृष्ठ 47 से 49</span></li>
+            <li id="g2"><span class="reference-text"><a href="https://book.example.org/z">इतिहास</a>, 47 से 49 पृष्ठ तक</span></li>
+            <li id="g3"><span class="reference-text"><a href="https://book.example.org/z">इतिहास</a>, 54 से 74 पृष्ठ तक</span></li>
+            <li id="g4"><span class="reference-text"><a href="https://book.example.org/z">इतिहास</a>, 54 से 74 पृष्ठ तक</span></li>
+        </ol>
+    `);
+
+    const dups = extractDuplicatesFromDOM(doc, 0);
+    // book.example.org/x and book.example.org/y must have 0 duplicates
+    assert.equal(dups.some((d) => d.key === 'book.example.org/x'), false);
+    assert.equal(dups.some((d) => d.key === 'book.example.org/y'), false);
+
+    // book.example.org/z must produce TWO separate duplicate clusters: [g1, g2] (47-49) and [g3, g4] (54-74)
+    const zDups = dups.filter((d) => d.key === 'book.example.org/z');
+    assert.equal(zDups.length, 2);
+    assert.deepEqual(zDups[0].refs.map((r) => r.id), ['g1', 'g2']);
+    assert.deepEqual(zDups[1].refs.map((r) => r.id), ['g3', 'g4']);
+});
+

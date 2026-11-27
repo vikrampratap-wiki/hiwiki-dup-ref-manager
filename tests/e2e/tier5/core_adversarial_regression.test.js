@@ -187,4 +187,48 @@ describe('Tier 5 — Core Adversarial & Performance Regressions (Bundled dist/Du
             envMerge.destroy();
         }
     });
+
+    it('Proactive v6.1: never merges 47 से 49 पृष्ठ तक / 49 से 52 / 54 से 74 पृष्ठ तक, handles {{Webarchive}}, conflicted names, and structured bestRef in bundled Fix Mode', async () => {
+        const wikitext = [
+            'तथ्य १<ref>{{cite book|isbn=978-81-123-4567-8|title=ग्रंथ}} 47 से 49 पृष्ठ तक</ref>',
+            'तथ्य २<ref>{{cite book|isbn=978-81-123-4567-8|title=ग्रंथ}} 49 से 52</ref>',
+            'तथ्य ३<ref>{{cite book|isbn=978-81-123-4567-8|title=ग्रंथ}} 54 से 74 पृष्ठ तक</ref>',
+            'संविधान १<ref>[https://law.example.org/const संविधान], अनुच्छेद 14</ref>',
+            'संविधान २<ref>[https://law.example.org/const संविधान], अनुच्छेद 21</ref>',
+            'वही १<ref>वही, 47 से 49 पृष्ठ तक</ref>',
+            'वही २<ref>वही, 47 से 49 पृष्ठ तक</ref>',
+            'वेब १<ref>[https://news.example.org/item बहुत लंबा अफ़ॉर्मेटेड वर्णन <!-- अतिरिक्त टिप्पणी -->] {{Webarchive|url=https://web.archive.org/web/2021/https://news.example.org/item}}</ref>',
+            'वेब २<ref>{{cite news|url=https://news.example.org/item|title=शीर्षक|archive-url=https://web.archive.org/web/2021/https://news.example.org/item}}</ref>',
+            'टकराव १<ref name="dup">https://sitea.example.org/1</ref>',
+            'टकराव २<ref name="dup">https://siteb.example.org/2</ref>',
+            'टकराव ३<ref>https://siteb.example.org/2</ref>',
+            'अनाथ <ref name="dup" />',
+            '== सन्दर्भ ==',
+            '{{Duplicated citations|reason=test}}',
+            '{{Reflist}}'
+        ].join('\n');
+
+        const env = bootSpecialPage({
+            pages: { 'पृष्ठ परास ई2ई': { wikitext } }
+        });
+        try {
+            await runFix(env, { titles: ['पृष्ठ परास ई2ई'], opMode: 'autosave', matchRule: 'url_and_sim', minSim: 0, removeTpl: true });
+            assert.equal(env.edits.length, 1);
+            const saved = env.edits[0].text;
+            assert.ok(saved.includes('47 से 49 पृष्ठ तक</ref>'));
+            assert.ok(saved.includes('49 से 52</ref>'));
+            assert.ok(saved.includes('54 से 74 पृष्ठ तक</ref>'));
+            assert.ok(saved.includes('अनुच्छेद 14</ref>'));
+            assert.ok(saved.includes('अनुच्छेद 21</ref>'));
+            assert.equal((saved.match(/वही, 47 से 49 पृष्ठ तक/g) || []).length, 2);
+            assert.ok(saved.includes('{{cite news|url=https://news.example.org/item'));
+            assert.ok(saved.includes('अनाथ <ref name="dup" />'));
+            assert.match(saved, /<ref name="siteb_\d+">https:\/\/siteb\.example\.org\/2<\/ref>/);
+            assert.match(saved, /<ref name="siteb_\d+" \/>/);
+            assert.equal(/Duplicated citations/i.test(saved), false);
+            assertAllApiCallsHaveUserAgent(env);
+        } finally {
+            env.destroy();
+        }
+    });
 });

@@ -102,7 +102,14 @@ function isGenericRootUrl(rawUrl) {
             cleanPath === '/index.html' ||
             cleanPath === '/index.htm' ||
             cleanPath === '/index.php' ||
-            cleanPath === '/home'
+            cleanPath === '/index.aspx' ||
+            cleanPath === '/index.jsp' ||
+            cleanPath === '/default.aspx' ||
+            cleanPath === '/default.html' ||
+            cleanPath === '/default.htm' ||
+            cleanPath === '/home' ||
+            cleanPath === '/home.html' ||
+            cleanPath === '/home.htm'
         );
         return isHomePath && !uObj.search && !uObj.hash;
     } catch (e) {
@@ -444,7 +451,6 @@ function extractPrimaryTargetFromWikitext(refContent) {
         if (urlInsideField) {
             const expNorm = normalizeExternalUrl(urlInsideField[0]);
             if (expNorm) {
-                hasExplicitUrl = true;
                 if (isWikipediaUrl(expNorm)) {
                     return {
                         kind: 'none',
@@ -456,6 +462,7 @@ function extractPrimaryTargetFromWikitext(refContent) {
                     };
                 }
                 if (!isIgnoredUrl(expNorm, '')) {
+                    hasExplicitUrl = true;
                     const urlKey = normalizeUrlKey(expNorm);
                     if (urlKey) {
                         return {

@@ -159,6 +159,56 @@ function _normalizeRefContentForExactMatch(content) {
     return out;
 }
 
+function _buildConflictedNameSet(fullCandidateTokens) {
+    const byKey = Object.create(null);
+    const conflicted = new Set();
+
+    for (let i = 0; i < fullCandidateTokens.length; i++) {
+        const tk = fullCandidateTokens[i];
+        if (tk.isSelfClosing || tk.isInsideLDR || !tk.name || tk.follow || tk.extends) continue;
+        const key = (tk.group || '') + '::' + tk.name;
+        if (!byKey[key]) {
+            byKey[key] = tk;
+        } else {
+            const first = byKey[key];
+            const sameExact = first.normContent === tk.normContent &&
+                ((!first.targetKey && !tk.targetKey) || _targetsMatchForClustering(first, tk));
+            const sameTargetAndDiff = _targetsMatchForClustering(first, tk) && first.diffKey === tk.diffKey;
+            if (!sameExact && !sameTargetAndDiff) {
+                conflicted.add(key);
+            }
+        }
+    }
+
+    return conflicted;
+}
+
+function _scoreRefQuality(refObj) {
+    const raw = String(refObj && refObj.content || '');
+    const uncommented = raw.replace(/<!--[\s\S]*?-->/g, ' ').trim();
+    let score = Math.min(uncommented.length, 5000);
+
+    if (/\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:cite[\s_a-z]*|citation|उद्धरण|सन्दर्भ|वेब\s+सन्दर्भ|पुस्तक\s+सन्दर्भ|समाचार\s+सन्दर्भ)(?=[|\s}])/i.test(uncommented)) {
+        score += 10000;
+    }
+    if (/\|\s*archive-?url\s*=\s*[^|}\s]+/i.test(uncommented) || /\{\{\s*webarchive\b/i.test(uncommented)) {
+        score += 1000;
+    }
+    const metaFields = [
+        /\|\s*title\s*=\s*[^|}\s]+/i,
+        /\|\s*(?:author\d*|last\d*)\s*=\s*[^|}\s]+/i,
+        /\|\s*(?:date|year)\s*=\s*[^|}\s]+/i,
+        /\|\s*(?:doi|isbn|pmid|pmc|jstor|arxiv)\s*=\s*[^|}\s]+/i,
+        /\|\s*(?:publisher|work|website|newspaper|journal)\s*=\s*[^|}\s]+/i
+    ];
+    for (let i = 0; i < metaFields.length; i++) {
+        if (metaFields[i].test(uncommented)) {
+            score += 100;
+        }
+    }
+    return score;
+}
+
 function _hasUnresolvedDuplicateRefs(wikitext) {
     const ignored = getIgnoredRanges(wikitext);
     const ldr = getLdrRanges(wikitext, ignored);
@@ -329,6 +379,12 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
         }
     }
 
+    const conflictedNamesSet = _buildConflictedNameSet(
+        refTokens.filter(function (t) {
+            return !t.isSelfClosing && !t.isInsideLDR && !t.follow && !t.extends && t.content && t.content.length > 0;
+        })
+    );
+
     const replacementsMap = new Map();
     const renamedOldNamesMap = Object.create(null);
     const nameCounter = { val: 0 };
@@ -339,11 +395,12 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
         const cluster = clusters[c];
         const clusterGroup = cluster[0].group || '';
 
-        // 2-pass canonical name selection: prefer valid non-integer name, else generate
+        // 2-pass canonical name selection: prefer valid non-integer non-conflicted name, else generate
         let chosenName = '';
         for (let m = 0; m < cluster.length; m++) {
-            if (isValidRefName(cluster[m].name)) {
-                chosenName = cluster[m].name;
+            const candName = cluster[m].name;
+            if (isValidRefName(candName) && !conflictedNamesSet.has(clusterGroup + '::' + candName)) {
+                chosenName = candName;
                 break;
             }
         }
@@ -351,19 +408,22 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
             chosenName = generateRefNameFromTarget(cluster[0].targetKey, usedNamesExact, nameCounter);
         }
 
-        // Pass 2: record all distinct old names in the same group (case-sensitive!)
+        // Pass 2: record all distinct non-conflicted old names in the same group (case-sensitive!)
         for (let m = 0; m < cluster.length; m++) {
             const oldName = cluster[m].name;
-            if (oldName && oldName !== chosenName) {
+            if (oldName && oldName !== chosenName && !conflictedNamesSet.has(clusterGroup + '::' + oldName)) {
                 const oldKey = clusterGroup + '::' + oldName;
                 renamedOldNamesMap[oldKey] = chosenName;
             }
         }
 
         let bestRef = cluster[0];
+        let bestScore = _scoreRefQuality(bestRef);
         for (let b = 1; b < cluster.length; b++) {
-            if (cluster[b].content.length > bestRef.content.length) {
+            const candScore = _scoreRefQuality(cluster[b]);
+            if (candScore > bestScore) {
                 bestRef = cluster[b];
+                bestScore = candScore;
             }
         }
 

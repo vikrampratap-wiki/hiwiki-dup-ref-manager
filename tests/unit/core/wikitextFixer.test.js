@@ -317,3 +317,48 @@ test('Tier 5: consolidateDuplicateRefsInWikitext preserves differing pages after
     assert.ok(mergeNestedRes.newWikitext.includes('name="outer_1"'));
     assert.ok(mergeNestedRes.newWikitext.includes('E<ref>{{cite web|url=https://inner.example/a|title=Separate}}</ref>'));
 });
+
+test('Proactive v6.1: never merges 47 से 49 पृष्ठ तक / 49 से 52 / 54 से 74 पृष्ठ तक, protects conflicted names, and prefers structured templates', () => {
+    const pageRangesWt = [
+        'क<ref>{{cite book|isbn=978-81-123-4567-8|title=भारत का इतिहास}} 47 से 49 पृष्ठ तक</ref>',
+        'ख<ref>{{cite book|isbn=978-81-123-4567-8|title=भारत का इतिहास}} 49 से 52</ref>',
+        'ग<ref>{{cite book|isbn=978-81-123-4567-8|title=भारत का इतिहास}} 54 से 74 पृष्ठ तक</ref>',
+        'घ<ref>{{cite book|isbn=978-81-123-4567-8|title=भारत का इतिहास|volume=1}}</ref>',
+        'ङ<ref>{{cite book|isbn=978-81-123-4567-8|title=भारत का इतिहास|volume=2}}</ref>',
+        'च<ref>वही, 47 से 49 पृष्ठ तक</ref>',
+        'छ<ref>वही, 47 से 49 पृष्ठ तक</ref>'
+    ].join('\n');
+    const pageRangesRes = consolidateDuplicateRefsInWikitext(pageRangesWt, 'url_and_sim', 0, false);
+    assert.equal(pageRangesRes.changed, false);
+    assert.equal(pageRangesRes.mergedCount, 0);
+    assert.equal(pageRangesRes.hasRemainingDuplicates, false);
+
+    // Genuine duplicate with matching range (47 से 49 पृष्ठ तक vs पृष्ठ 47 से 49 तक) MUST still merge
+    const sameRangeWt = [
+        'अ<ref>[https://example.com/book पुस्तक], 47 से 49 पृष्ठ तक</ref>',
+        'ब<ref>[https://example.com/book पुस्तक], पृष्ठ 47 से 49 तक</ref>'
+    ].join('\n');
+    const sameRangeRes = consolidateDuplicateRefsInWikitext(sameRangeWt, 'url_and_sim', 0, false);
+    assert.equal(sameRangeRes.mergedCount, 1);
+
+    // Conflicted duplicate name guard: <ref name="dup"> for Site A must not be hijacked by Site B
+    const conflictedWt = [
+        'A<ref name="dup">https://sitea.example.org/a</ref>',
+        'B<ref name="dup">https://siteb.example.org/b</ref>',
+        'C<ref>https://siteb.example.org/b</ref>',
+        'D<ref name="dup" />'
+    ].join('\n');
+    const conflictedRes = consolidateDuplicateRefsInWikitext(conflictedWt, 'url_and_sim', 0, false);
+    assert.equal(conflictedRes.mergedCount, 1);
+    assert.ok(conflictedRes.newWikitext.includes('D<ref name="dup" />'), 'Self-closing conflicted ref must remain intact');
+    assert.ok(conflictedRes.newWikitext.includes('<ref name="siteb_1">'), 'Must generate non-conflicted name for Site B cluster');
+
+    // Structured template + archive-url wins over longer unstructured plain link + comment, and {{Webarchive}} merges cleanly
+    const qualityWt = [
+        'P1<ref>[https://news.example.org/story यह बहुत ही लंबा अनफ़ॉर्मेटेड वर्णन है <!-- लंबा कमेंट -->] {{Webarchive|url=https://web.archive.org/web/2021/https://news.example.org/story}}</ref>',
+        'P2<ref>{{cite news|url=https://news.example.org/story|title=शीर्षक|archive-url=https://web.archive.org/web/2021/https://news.example.org/story}}</ref>'
+    ].join('\n');
+    const qualityRes = consolidateDuplicateRefsInWikitext(qualityWt, 'url_and_sim', 0, false);
+    assert.equal(qualityRes.mergedCount, 1);
+    assert.ok(qualityRes.newWikitext.includes('{{cite news|url=https://news.example.org/story'));
+});

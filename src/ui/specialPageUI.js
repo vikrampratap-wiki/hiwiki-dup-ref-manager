@@ -3,6 +3,7 @@
 // @bundle-ignore-start
 const { DRM_USER_AGENT, OPEN_LINK, CLOSE_LINK } = require('../core/constants');
 const { extractPrimaryTargetFromWikitext } = require('../core/urlAndIds');
+const { extractDifferentiatingParams } = require('../core/differentiation');
 const { extractUniqueRefBlocksFromWikitext } = require('../core/refParser');
 const { hasDuplicateTemplate } = require('../core/templateOps');
 const {
@@ -1201,8 +1202,9 @@ function initUnifiedDupRefUI(initialMode, env) {
                     for (let rIdx = 0; rIdx < uniqueRefs.length; rIdx++) {
                         const target = extractPrimaryTargetFromWikitext(uniqueRefs[rIdx]);
                         if (target && target.key) {
-                            targetFreq[target.key] = (targetFreq[target.key] || 0) + 1;
-                            if (targetFreq[target.key] >= 2) {
+                            const freqKey = target.key + '::' + extractDifferentiatingParams(uniqueRefs[rIdx]);
+                            targetFreq[freqKey] = (targetFreq[freqKey] || 0) + 1;
+                            if (targetFreq[freqKey] >= 2) {
                                 hasRepeatedTarget = true;
                                 break;
                             }

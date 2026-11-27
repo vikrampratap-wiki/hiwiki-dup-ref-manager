@@ -157,3 +157,14 @@ test('Tier 5: extractPrimaryTargetFromWikitext ignores depth-0 pipes before temp
     assert.equal(bareUrlWithPipe.kind, 'url');
     assert.equal(bareUrlWithPipe.key, 'example.com/a');
 });
+
+test('Proactive v6.1: {{Webarchive|url=...}} does not block primary bracketed external URL and home paths expand', () => {
+    const withWebarchive = extractPrimaryTargetFromWikitext(
+        '[https://example.com/news/42 मुख्य समाचार] {{Webarchive|url=https://web.archive.org/web/20210101000000/https://example.com/news/42|date=2021}}'
+    );
+    assert.equal(withWebarchive.kind, 'url');
+    assert.equal(withWebarchive.key, 'example.com/news/42');
+
+    assert.equal(isGenericRootUrl('https://example.gov.in/default.aspx'), true);
+    assert.equal(isGenericRootUrl('https://example.gov.in/index.aspx'), true);
+});

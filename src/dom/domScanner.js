@@ -10,7 +10,7 @@ const {
     extractIdentifiersFromText
 } = require('../core/urlAndIds');
 const { calculateSimilarityPct } = require('../core/similarity');
-const { areIntentionallyDifferentCitations } = require('../core/differentiation');
+const { extractDomDifferentiatingKey, areIntentionallyDifferentCitations } = require('../core/differentiation');
 // @bundle-ignore-end
 
 function _safeCssEscape(value) {
@@ -394,18 +394,25 @@ function extractDuplicatesFromDOM(rootDoc, minSimilarityPct) {
                 quotes: quotes
             };
 
-            if (targetMap.has(target.key)) {
-                targetMap.get(target.key).refs.push(refObj);
+            const diffKey = extractDomDifferentiatingKey(target.url || target.key, refObj);
+            const bucketKey = target.key + '::' + diffKey;
+
+            if (targetMap.has(bucketKey)) {
+                targetMap.get(bucketKey).refs.push(refObj);
             } else {
-                targetMap.set(target.key, {
+                targetMap.set(bucketKey, {
+                    targetKey: target.key,
+                    bucketKey: bucketKey,
                     target: target,
                     refs: [refObj]
                 });
             }
         }
 
-        targetMap.forEach(function (entry, targetKey) {
-            if (entry.refs.length < 2 || seenKeysInList.has(targetKey)) return;
+        targetMap.forEach(function (entry) {
+            const targetKey = entry.targetKey;
+            const bucketKey = entry.bucketKey;
+            if (entry.refs.length < 2 || seenKeysInList.has(bucketKey)) return;
 
             const requiredSim = entry.target.isGenericRoot ? Math.max(minSim, 80) : minSim;
             const clusters = _clusterBucketRefs(entry.refs, requiredSim);
@@ -446,7 +453,7 @@ function extractDuplicatesFromDOM(rootDoc, minSimilarityPct) {
                     return base;
                 });
 
-                seenKeysInList.add(targetKey);
+                seenKeysInList.add(bucketKey);
                 duplicates.push({
                     key: targetKey,
                     kind: entry.target.kind,

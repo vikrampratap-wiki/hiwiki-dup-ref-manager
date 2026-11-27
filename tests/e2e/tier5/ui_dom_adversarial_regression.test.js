@@ -325,4 +325,52 @@ describe('Tier 5 — UI, DOM, Cache & On-Page Adversarial Regressions (Bundled d
             env.destroy();
         }
     });
+
+    it('Proactive v6.1: wikitext_fast prefilter, Scan mode, and on-page checker treat 47 से 49 पृष्ठ तक / 49 से 52 / 54 से 74 पृष्ठ तक and पृ॰ as non-duplicate', async () => {
+        const wikitext = [
+            'क<ref>[https://book.example.org/hi ग्रंथ], 47 से 49 पृष्ठ तक</ref>',
+            'ख<ref>[https://book.example.org/hi ग्रंथ], 49 से 52</ref>',
+            'ग<ref>[https://book.example.org/hi ग्रंथ], 54 से 74 पृष्ठ तक</ref>',
+            '== सन्दर्भ ==',
+            '{{Reflist}}'
+        ].join('\n');
+        const parsedHtml = `
+            <div class="mw-parser-output">
+                <div class="mw-heading mw-heading2"><h2 id="सन्दर्भ">सन्दर्भ</h2></div>
+                <div class="reflist"><ol class="references">
+                    <li id="r0"><span class="reference-text"><a href="https://book.example.org/hi">ग्रंथ</a></span></li>
+                    <li id="r1"><span class="reference-text"><a href="https://book.example.org/hi">ग्रंथ</a>, 47 से 49 पृष्ठ तक</span></li>
+                    <li id="r2"><span class="reference-text"><a href="https://book.example.org/hi">ग्रंथ</a>, 49 से 52</span></li>
+                    <li id="r3"><span class="reference-text"><a href="https://book.example.org/hi">ग्रंथ</a>, 54 से 74 पृष्ठ तक</span></li>
+                    <li id="r4"><span class="reference-text"><a href="https://book.example.org/cs1">सीएस1</a>, पृ॰ १२</span></li>
+                    <li id="r5"><span class="reference-text"><a href="https://book.example.org/cs1">सीएस1</a>, पृ॰ १५</span></li>
+                </ol></div>
+            </div>
+        `;
+
+        const artEnv = bootArticlePage({ title: 'पृष्ठ_परास_लेख', parsedHtml });
+        try {
+            assert.equal(artEnv.document.querySelector('.duplicate-references-table'), null);
+        } finally {
+            artEnv.destroy();
+        }
+
+        const spEnv = bootSpecialPage({
+            pages: { 'पृष्ठ परास लेख': { wikitext, parsedHtml } }
+        });
+        try {
+            spEnv.$('#drm-input-a').val('पृष्ठ परास लेख').trigger('input');
+            spEnv.$('#drm-filter-type').val('wikitext_fast').trigger('change');
+            spEnv.$('#drm-prefilter-btn').trigger('click');
+            await spEnv.waitFor(() => !spEnv.$('#drm-prefilter-btn').prop('disabled'));
+            await spEnv.flush();
+            assert.equal(spEnv.$('#drm-input-a').val().trim(), '');
+            assert.match(spEnv.$('#drm-input-b').val(), /पृष्ठ परास लेख/);
+
+            await runScan(spEnv, { titles: ['पृष्ठ परास लेख'], minSim: 0, keepOnlyDups: false });
+            assert.equal(spEnv.$('#drm-results-tbody tr.drm-result-row').length, 0);
+        } finally {
+            spEnv.destroy();
+        }
+    });
 });

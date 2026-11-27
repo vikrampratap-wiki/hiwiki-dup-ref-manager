@@ -22,10 +22,10 @@
   - Automatically inspects article views (`wgNamespaceNumber === 0` or `सदस्य:` namespace `2`, `wgAction === 'view'`, non-diff) across modern `.mw-heading` (`h1`–`h6`), legacy headings, `.reflist`, `.mw-references-wrap`, and bare `ol.references` sections.
   - Renders a collapsible `.duplicate-references-table` above each affected reference list with hover highlighting, similarity indicators, and direct quick-fix / tagging controls.
 - **MediaWiki Cite & Devanagari Compliance (`Cite एवं देवनागरी मानक`)**
-  - Case-sensitive `name` and `group` handling (`"News"` vs `"news"`), non-integer name preference over invalid numeric names (`name="1"`), and preservation of `follow` / `extends` attributes.
+  - Case-sensitive `name` and `group` handling (`"News"` vs `"news"`), non-integer and non-conflicted name preference (never hijacking broken duplicate-name citations or `name="1"`), `follow` / `extends` preservation, and structure-aware `bestRef` selection preferring `{{Cite}}` templates and `|archive-url=`.
   - Strict protection of `<!-- ... -->`, `<nowiki>`, `<pre>`, `<syntaxhighlight>`, `<source>`, `<code>`, `<math>`, `<timeline>`, `<templatedata>`, `<noinclude>`, `<includeonly>`, `<onlyinclude>`, and LDR blocks (`<references>...</references>`, `{{Reflist|refs=...}}`).
-  - Unicode/Devanagari page-number differentiation (`पृ.`, `पृष्ठ`, Devanagari digits `०-९`), balanced parsing of nested `{{...}}` and `[[...]]` inside `|quote=` / `|pages=`, shorthand back-reference protection (`Ibid.`, `वही`, etc.), and immunity to false positives like `S&P 500`.
-  - Scoped `wikipedia.org` exclusion checking only the primary citation target (never discarding external citations that merely wikilink an author or publisher), plus `Api-User-Agent` headers on every `mw.Api` request.
+  - Unicode/Devanagari page-range differentiation (`47 से 49 पृष्ठ तक`, `49 से 52`, `54 से 74 पृष्ठ तक`, `पृ.`, `पृ॰`, `पृष्ठ संख्या`, Devanagari digits `०-९`, Roman/alphanumeric pages), structural/legal/scriptural locators (`volume`, `भाग`, `खंड`, `अनुच्छेद`, `धारा`, `श्लोक`), balanced parsing of nested `{{...}}` and `[[...]]` inside `|quote=` / `|pages=`, shorthand back-reference protection (`Ibid.`, `वही, 47 से 49 पृष्ठ तक`), and immunity to false positives like `S&P 500` or title year spans.
+  - Scoped `wikipedia.org` exclusion checking only the primary citation target (never discarding external citations that merely wikilink an author or publisher), `{{Webarchive}}` bracketed-URL fallback, plus `Api-User-Agent` headers on every `mw.Api` request.
 
 ---
 
