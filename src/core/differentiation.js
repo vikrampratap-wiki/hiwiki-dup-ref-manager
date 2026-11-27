@@ -482,45 +482,70 @@ function extractPageMentionsUnicode(text) {
     });
 }
 
-function extractDifferentiatingParams(refContent) {
-    if (!refContent || typeof refContent !== 'string') return '';
-    const diffs = [];
+function extractDiffBreakdown(refContent) {
+    if (!refContent || typeof refContent !== 'string') {
+        return {
+            fullDiffKey: '',
+            nonPageDiffKey: '',
+            pageRangeText: '',
+            hasNestedPageMarkup: false
+        };
+    }
+
+    const allDiffs = [];
+    const nonPageDiffs = [];
+    let hasNestedPageMarkup = false;
+    let firstCanonicalPage = '';
 
     const pageVals = extractBalancedParamValue(refContent, _DIFF_PAGE_PARAMS);
     if (pageVals.length > 0) {
         const canonPageVals = pageVals.map(function (v) {
             // Preserve nested template/wikilink markup verbatim while normalizing plain numeric ranges
             if (v.indexOf('{{') !== -1 || v.indexOf('[[') !== -1) {
+                hasNestedPageMarkup = true;
                 return v.replace(/\s+/g, ' ').trim().toLowerCase();
             }
             return _canonicalizePageExpr(v);
         });
-        diffs.push('page:' + canonPageVals.join(','));
+        if (!hasNestedPageMarkup && canonPageVals[0]) {
+            firstCanonicalPage = canonPageVals[0];
+        }
+        allDiffs.push('page:' + canonPageVals.join(','));
     }
 
     const chapVals = extractBalancedParamValue(refContent, _DIFF_CHAPTER_PARAMS);
     if (chapVals.length > 0) {
-        diffs.push('chapter:' + chapVals.join(',').replace(/\s+/g, ' ').trim().toLowerCase());
+        const entry = 'chapter:' + chapVals.join(',').replace(/\s+/g, ' ').trim().toLowerCase();
+        allDiffs.push(entry);
+        nonPageDiffs.push(entry);
     }
 
     const volVals = extractBalancedParamValue(refContent, _DIFF_VOLUME_ISSUE_PARAMS);
     if (volVals.length > 0) {
-        diffs.push('vol:' + volVals.join(',').replace(/\s+/g, ' ').trim().toLowerCase());
+        const entry = 'vol:' + volVals.join(',').replace(/\s+/g, ' ').trim().toLowerCase();
+        allDiffs.push(entry);
+        nonPageDiffs.push(entry);
     }
 
     const specLocVals = extractBalancedParamValue(refContent, _DIFF_SPECIAL_LOC_PARAMS);
     if (specLocVals.length > 0) {
-        diffs.push('loc:' + specLocVals.join(',').replace(/\s+/g, ' ').trim().toLowerCase());
+        const entry = 'loc:' + specLocVals.join(',').replace(/\s+/g, ' ').trim().toLowerCase();
+        allDiffs.push(entry);
+        nonPageDiffs.push(entry);
     }
 
     const quoteVals = extractBalancedParamValue(refContent, _DIFF_QUOTE_PARAMS);
     if (quoteVals.length > 0) {
-        diffs.push('quote:' + quoteVals.join(',').replace(/\s+/g, ' ').trim().toLowerCase());
+        const entry = 'quote:' + quoteVals.join(',').replace(/\s+/g, ' ').trim().toLowerCase();
+        allDiffs.push(entry);
+        nonPageDiffs.push(entry);
     }
 
     const timeVals = extractBalancedParamValue(refContent, _DIFF_TIME_PARAMS);
     if (timeVals.length > 0) {
-        diffs.push('time:' + timeVals.join(',').replace(/\s+/g, ' ').trim().toLowerCase());
+        const entry = 'time:' + timeVals.join(',').replace(/\s+/g, ' ').trim().toLowerCase();
+        allDiffs.push(entry);
+        nonPageDiffs.push(entry);
     }
 
     const uncommentedRef = refContent.replace(/<!--[\s\S]*?-->/g, ' ');
@@ -543,12 +568,17 @@ function extractDifferentiatingParams(refContent) {
     }
 
     if (canonPlainPages.length > 0) {
-        diffs.push('plainpage:' + canonPlainPages.join(','));
+        allDiffs.push('plainpage:' + canonPlainPages.join(','));
+        if (!firstCanonicalPage && !hasNestedPageMarkup) {
+            firstCanonicalPage = canonPlainPages.join(', ');
+        }
     }
 
     const structLocs = _extractStructuralLocators(uncommentedRef);
     if (structLocs.length > 0) {
-        diffs.push('struct:' + structLocs.join(','));
+        const entry = 'struct:' + structLocs.join(',');
+        allDiffs.push(entry);
+        nonPageDiffs.push(entry);
     }
 
     const lowerRef = uncommentedRef.toLowerCase();
@@ -562,11 +592,156 @@ function extractDifferentiatingParams(refContent) {
     if (hasVideoHost) {
         const vidTime = uncommentedRef.match(/\b\d{1,2}:\d{2}(?:[–\-]\d{1,2}:\d{2})?\b/g);
         if (vidTime) {
-            diffs.push('vidtime:' + vidTime.join(','));
+            const entry = 'vidtime:' + vidTime.join(',');
+            allDiffs.push(entry);
+            nonPageDiffs.push(entry);
         }
     }
 
-    return diffs.join('||');
+    const pageRangeText = (!hasNestedPageMarkup && firstCanonicalPage)
+        ? firstCanonicalPage.replace(/-/g, '–')
+        : '';
+
+    return {
+        fullDiffKey: allDiffs.join('||'),
+        nonPageDiffKey: nonPageDiffs.join('||'),
+        pageRangeText: pageRangeText,
+        hasNestedPageMarkup: hasNestedPageMarkup
+    };
+}
+
+function extractDifferentiatingParams(refContent) {
+    return extractDiffBreakdown(refContent).fullDiffKey;
+}
+
+const _RP_STRIP_PAGE_PARAM_SET = new Set([
+    'page', 'pages', 'p', 'pp',
+    'पृष्ठ', 'पृ', 'पृष्ठ संख्या', 'पृष्ठों', 'पेज', 'पेज़', 'पन्ना', 'पन्ने'
+]);
+
+function stripPageLocatorsForRp(refContent) {
+    if (!refContent || typeof refContent !== 'string') return '';
+
+    // 1. Remove top-level page template parameters cleanly
+    const out = [];
+    let tplDepth = 0;
+    let linkDepth = 0;
+    let inComment = false;
+    let activeParam = null;
+    let copyFrom = 0;
+    const len = refContent.length;
+
+    for (let i = 0; i < len; ) {
+        if (inComment) {
+            if (refContent.startsWith('-->', i)) {
+                inComment = false;
+                i += 3;
+            } else {
+                i++;
+            }
+            continue;
+        }
+        if (refContent.startsWith('<!--', i)) {
+            inComment = true;
+            i += 4;
+            continue;
+        }
+        if (refContent.startsWith('{{', i)) {
+            tplDepth++;
+            i += 2;
+            continue;
+        }
+        if (refContent.startsWith('}}', i)) {
+            if (activeParam && tplDepth - 1 < activeParam.paramPipeDepth) {
+                if (!activeParam.readingName && _RP_STRIP_PAGE_PARAM_SET.has(activeParam.paramName)) {
+                    out.push(refContent.slice(copyFrom, activeParam.pipeStart));
+                    copyFrom = i;
+                }
+                activeParam = null;
+            }
+            if (tplDepth > 0) tplDepth--;
+            i += 2;
+            continue;
+        }
+        if (refContent.startsWith('[[', i)) {
+            linkDepth++;
+            i += 2;
+            continue;
+        }
+        if (refContent.startsWith(']]', i)) {
+            if (linkDepth > 0) linkDepth--;
+            i += 2;
+            continue;
+        }
+        const ch = refContent.charAt(i);
+        if (ch === '|' && tplDepth > 0 && linkDepth === 0) {
+            if (activeParam && tplDepth <= activeParam.paramPipeDepth) {
+                if (!activeParam.readingName && _RP_STRIP_PAGE_PARAM_SET.has(activeParam.paramName)) {
+                    out.push(refContent.slice(copyFrom, activeParam.pipeStart));
+                    copyFrom = i;
+                }
+                activeParam = null;
+            }
+            if (!activeParam) {
+                activeParam = {
+                    paramPipeDepth: tplDepth,
+                    pipeStart: i,
+                    readingName: true,
+                    nameBuf: '',
+                    paramName: ''
+                };
+            }
+            i++;
+            continue;
+        }
+        if (ch === '=' && activeParam && activeParam.readingName && tplDepth === activeParam.paramPipeDepth && linkDepth === 0) {
+            activeParam.paramName = activeParam.nameBuf.trim().toLowerCase();
+            activeParam.readingName = false;
+            i++;
+            continue;
+        }
+        if (activeParam && activeParam.readingName && tplDepth === activeParam.paramPipeDepth && linkDepth === 0) {
+            activeParam.nameBuf += ch;
+        }
+        i++;
+    }
+    out.push(refContent.slice(copyFrom));
+    let res = out.join('').trim();
+
+    // 2. Strip trailing prose page mentions outside templates/links/URLs
+    const trailingProsePatterns = [
+        new RegExp('[,;:\\s]*' + _PAGE_PREFIX_KW + '(?:\\s*[:\\-]\\s*|\\s*)' + _PAGE_NUM_TOKEN + '(?:' + _PAGE_RANGE_SEP + _PAGE_NUM_TOKEN + ')*(?:\\s+तक)?[\\s.,;।]*$', 'g'),
+        new RegExp('[,;:\\s]*[0-9\\u0966-\\u096F]+(?:' + _PAGE_RANGE_SEP + '[0-9\\u0966-\\u096F]+)*(?:वें|वाँ|वां|th|st|nd|rd)?\\s*(?:पृष्ठ(?:ों)?|पृ[.\\u0970]?|पे(?:ज़|ज)|पन्नों|पन्ने|पन्ना|pages?)(?:\\s+तक)?[\\s.,;।]*$', 'g'),
+        /[,;:\s]*([0-9\u0966-\u096F]{1,4})\s+(?:से\s+लेकर|से)\s+([0-9\u0966-\u096F]{1,4})(?:\s+तक)?[\s.,;।]*$/g,
+        /[,;:\s]*\(([0-9\u0966-\u096F]{1,4})\s*[–—\-]\s*([0-9\u0966-\u096F]{1,4})(?:\s+तक)?\)[\s.,;।]*$/g,
+        /(?:[,;]\s*|\s+)([0-9\u0966-\u096F]{1,4})\s*[–—\-]\s*([0-9\u0966-\u096F]{1,4})(?:\s+तक)?[\s.,;।]*$/g
+    ];
+
+    let changed = true;
+    while (changed) {
+        changed = false;
+        for (let p = 0; p < trailingProsePatterns.length; p++) {
+            const re = trailingProsePatterns[p];
+            re.lastIndex = 0;
+            const m = re.exec(res);
+            if (m) {
+                // Only strip if match starts outside {{...}} and [[...]] and is not a year pair in unlabeled regexes
+                const prefix = res.slice(0, m.index);
+                const openTpl = (prefix.match(/\{\{/g) || []).length - (prefix.match(/\}\}/g) || []).length;
+                const openLink = (prefix.match(/\[\[/g) || []).length - (prefix.match(/\]\]/g) || []).length;
+                if (openTpl <= 0 && openLink <= 0) {
+                    if (p >= 2 && m[1] && m[2] && _isLikelyYearPair(m[1], m[2]) && m[0].indexOf('तक') === -1) {
+                        continue;
+                    }
+                    res = prefix.replace(/[,;:\s]+$/, '').trim();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    return res.trim();
 }
 
 function isShorthandBackRef(text) {
@@ -773,7 +948,9 @@ function areIntentionallyDifferentCitations(targetKey, refs) {
 module.exports = {
     extractBalancedParamValue,
     extractPageMentionsUnicode,
+    extractDiffBreakdown,
     extractDifferentiatingParams,
+    stripPageLocatorsForRp,
     extractDomDifferentiatingKey,
     isShorthandBackRef,
     areIntentionallyDifferentCitations

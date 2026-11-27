@@ -113,3 +113,22 @@ test('Tier 5: getLdrRanges detects {{टिप्पणीसूची<!-- comme
     assert.equal(ldr[0].kind, 'reflist');
     assert.equal(ldr[1].kind, 'reflist');
 });
+
+test('v6.2: getIgnoredRanges ignores <score>, <graph>, <mapframe>, <hiero>, <ce>, and <chem> blocks', () => {
+    const wt = [
+        'Body',
+        '<score>\\relative { c <ref>https://ignored.score</ref> }</score>',
+        '<graph>{"data": "<ref>https://ignored.graph</ref>"}</graph>',
+        '<mapframe width="100" height="100">{"text":"<ref>https://ignored.map</ref>"}</mapframe>',
+        '<hiero>A1-<ref>https://ignored.hiero</ref></hiero>',
+        '<ce>H2O <ref>https://ignored.ce</ref></ce>',
+        '<chem>CO2 <ref>https://ignored.chem</ref></chem>'
+    ].join('\n');
+
+    const ignored = getIgnoredRanges(wt);
+    for (const marker of ['ignored.score', 'ignored.graph', 'ignored.map', 'ignored.hiero', 'ignored.ce', 'ignored.chem']) {
+        const idx = wt.indexOf(marker);
+        assert.ok(idx !== -1);
+        assert.equal(isIndexInRanges(idx, ignored), true, 'Expected ignored range for ' + marker);
+    }
+});

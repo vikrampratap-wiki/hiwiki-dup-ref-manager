@@ -218,3 +218,102 @@ test('Tier 5: re-running initOnPageDuplicateChecker twice on shared .reflist is 
     assert.match(tables[1].textContent, /shared2\.example\.org\/b/);
 });
 
+test('v6.2: onPageChecker [यहीं प्रीव्यू एवं ठीक करें] opens diff modal and saves consolidated wikitext', async () => {
+    const dom = new JSDOM(`<!DOCTYPE html><html><body>
+        <div class="mw-parser-output">
+            <div class="mw-heading mw-heading2"><h2 id="सन्दर्भ">सन्दर्भ</h2></div>
+            <div class="reflist">
+                <ol class="references">
+                    <li id="q1"><span class="reference-text"><a href="https://quick.example.org/story">Story</a></span></li>
+                    <li id="q2"><span class="reference-text"><a href="https://quick.example.org/story">Story</a></span></li>
+                </ol>
+            </div>
+        </div>
+    </body></html>`);
+
+    const doc = dom.window.document;
+    const notifications = [];
+    const savedCalls = [];
+    const loadedStyles = [];
+    const pageWikitext = 'प्रथम<ref>{{cite web|url=https://quick.example.org/story|title=Story}}</ref> द्वितीय<ref>{{cite web|url=https://quick.example.org/story|title=Story}}</ref>\n== सन्दर्भ ==\n{{सन्दर्भसूची}}';
+
+    const mockMw = {
+        loader: {
+            load(styleName) { loadedStyles.push(styleName); }
+        },
+        config: {
+            get(k) {
+                if (k === 'wgPageName') return 'तत्काल_सुधार_परीक्षण';
+                if (k === 'wgCategories') return [];
+                return null;
+            }
+        },
+        util: {
+            addCSS() {},
+            getUrl(t, params) {
+                return '/wiki/' + t + (params ? '?' + new URLSearchParams(params).toString() : '');
+            }
+        },
+        notify(msg, opts) {
+            notifications.push({ msg, opts });
+        },
+        Api: function () {
+            return {
+                get() {
+                    return Promise.resolve({
+                        query: {
+                            pages: [{
+                                title: 'तत्काल सुधार परीक्षण',
+                                revisions: [{
+                                    revid: 991,
+                                    timestamp: '2026-11-27T00:00:00Z',
+                                    slots: { main: { content: pageWikitext } }
+                                }]
+                            }]
+                        }
+                    });
+                },
+                post(params) {
+                    if (params.action === 'compare') {
+                        return Promise.resolve({
+                            compare: { body: '<tr><td class="diff-addedline">merged ref diff</td></tr>' }
+                        });
+                    }
+                    return Promise.resolve({});
+                },
+                postWithToken(tokenType, params) {
+                    savedCalls.push({ tokenType, params });
+                    return Promise.resolve({ edit: { result: 'Success' } });
+                }
+            };
+        }
+    };
+
+    await initOnPageDuplicateChecker(doc, mockMw);
+    const quickBtn = doc.querySelector('.drm-onpage-quickfix-btn');
+    assert.ok(quickBtn);
+    assert.ok(quickBtn.textContent.includes('यहीं प्रीव्यू एवं ठीक करें'));
+
+    quickBtn.click();
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.ok(loadedStyles.includes('mediawiki.diff.styles'));
+    const modal = doc.querySelector('.drm-quickfix-overlay');
+    assert.ok(modal);
+    assert.match(modal.textContent, /संपादन सारांश/);
+    assert.match(modal.querySelector('.drm-quickfix-diff').innerHTML, /merged ref diff/);
+
+    const saveBtn = modal.querySelector('.drm-quickfix-save-btn');
+    assert.equal(saveBtn.disabled, false);
+    saveBtn.click();
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(savedCalls.length, 1);
+    assert.equal(savedCalls[0].tokenType, 'csrf');
+    assert.equal(savedCalls[0].params.title, 'तत्काल सुधार परीक्षण');
+    assert.match(savedCalls[0].params.text, /<ref name="/);
+    assert.match(savedCalls[0].params.text, /\/>/);
+    assert.equal(notifications.length, 1);
+    assert.ok(notifications[0].msg.includes('सहेजा गया'));
+});
+

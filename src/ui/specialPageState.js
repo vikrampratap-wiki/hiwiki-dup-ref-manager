@@ -43,7 +43,13 @@ function createSpecialPageState() {
         normalizeTitleKey: _normalizeStoreTitleKey,
 
         setActiveMode: function (mode) {
-            state.activeMode = mode === 'fix' ? 'fix' : 'scan';
+            if (mode === 'fix') {
+                state.activeMode = 'fix';
+            } else if (mode === 'sandbox') {
+                state.activeMode = 'sandbox';
+            } else {
+                state.activeMode = 'scan';
+            }
             return state.activeMode;
         },
 

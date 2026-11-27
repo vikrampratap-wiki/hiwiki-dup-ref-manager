@@ -14,16 +14,20 @@
   - Similarity-threshold-aware caching (`#drm-min-sim`) and `skipTagged` filtering for articles already carrying maintenance templates or featured/good article categories.
   - Safe insertion of `{{Duplicated citations}}` (with `|reason=` escaping for `|`, `{{`, `}}` and comment-aware section heading detection such as `== सन्दर्भ == <!-- ... -->`).
 - **Mode 2 — Fix, Diff Compare & Save (`एकीकरण एवं सहेजना मोड`)**
-  - Consolidates duplicate citations by normalized URL, canonical scholarly identifiers (`doi`, `pmid`, `pmc`, `jstor`, `bibcode`, `arxiv`, `isbn`), and similarity threshold (`url_and_sim` or `exact_only`), also accessible via `Special:BlankPage/RefResolver?targetpage=...`.
+  - Consolidates duplicate citations by normalized URL (with tracking param stripping for `utm_*`, `fbclid`, `gclid`, etc.), canonical scholarly identifiers (`doi`, `pmid` ↔ `pubmed`, `pmc` ↔ `pmc`, `jstor` ↔ `jstor.org`, `bibcode` ↔ `adsabs`, `arxiv`, `isbn-10` ↔ `isbn-13`), and similarity threshold (`url_and_sim` or `exact_only`), also accessible via `Special:BlankPage/RefResolver?targetpage=...`.
+  - Opt-in `{{rp}}` page-consolidation (`#drm-use-rp`) for same-source different-page citations (keeping strict page separation by default), Inline ↔ LDR reference reuse (reusing `<references>` / `{{Reflist|refs=...}}` names without modifying LDR) + `{{r|...}}` remapping, and safe cross-cluster metadata enrichment (`author`, `archive-url`, `date`, etc.).
   - Collapses adjacent duplicate tags (`<ref>u</ref><ref>u</ref>` → `<ref name="...">u</ref>`) and out-of-order consecutive repeat tags.
-  - Built-in MediaWiki `action=compare` diff preview, single-page save, and batch save with descriptive Hindi edit summaries.
+  - Built-in MediaWiki `action=compare` diff preview, selective per-cluster checkboxes (`.drm-cluster-chk`) in Review Mode, `< 40%` low-similarity risk warnings at `minSim=0`, single-page save, and batch save with descriptive Hindi edit summaries.
   - Removes `{{Duplicated citations}}` / `{{Duplicated_citations}}` / `{{साँचा:Duplicated citations}}` and aliases only when no unresolved duplicates remain (unless explicitly overridden).
+- **Mode 3 — Wikitext Sandbox & Draft Persistence (`सैंडबॉक्स परीक्षण एवं ड्राफ्ट सुरक्षा`)**
+  - Offline zero-API dry-run Sandbox tab (`#drm-tab-sandbox`) supporting `{{rp}}` toggles and instant wikitext copy.
+  - Automatic `sessionStorage` (`drm_hiwiki_draft_v1`) worklist & tab state preservation across accidental reloads.
 - **On-Page Duplicate Checker (`लेख-स्तरीय परीक्षक`)**
   - Automatically inspects article views (`wgNamespaceNumber === 0` or `सदस्य:` namespace `2`, `wgAction === 'view'`, non-diff) across modern `.mw-heading` (`h1`–`h6`), legacy headings, `.reflist`, `.mw-references-wrap`, and bare `ol.references` sections.
-  - Renders a collapsible `.duplicate-references-table` above each affected reference list with hover highlighting, similarity indicators, and direct quick-fix / tagging controls.
+  - Renders a collapsible `.duplicate-references-table` above each affected reference list with hover highlighting, similarity indicators, direct tagging, and an in-place `[यहीं प्रीव्यू एवं ठीक करें]` diff-and-save modal.
 - **MediaWiki Cite & Devanagari Compliance (`Cite एवं देवनागरी मानक`)**
   - Case-sensitive `name` and `group` handling (`"News"` vs `"news"`), non-integer and non-conflicted name preference (never hijacking broken duplicate-name citations or `name="1"`), `follow` / `extends` preservation, and structure-aware `bestRef` selection preferring `{{Cite}}` templates and `|archive-url=`.
-  - Strict protection of `<!-- ... -->`, `<nowiki>`, `<pre>`, `<syntaxhighlight>`, `<source>`, `<code>`, `<math>`, `<timeline>`, `<templatedata>`, `<noinclude>`, `<includeonly>`, `<onlyinclude>`, and LDR blocks (`<references>...</references>`, `{{Reflist|refs=...}}`).
+  - Strict protection of `<!-- ... -->`, `<nowiki>`, `<pre>`, `<syntaxhighlight>`, `<source>`, `<code>`, `<math>`, `<timeline>`, `<score>`, `<graph>`, `<mapframe>`, `<hiero>`, `<ce>`, `<chem>`, `<templatedata>`, `<noinclude>`, `<includeonly>`, `<onlyinclude>`, and LDR blocks (`<references>...</references>`, `{{Reflist|refs=...}}`).
   - Unicode/Devanagari page-range differentiation (`47 से 49 पृष्ठ तक`, `49 से 52`, `54 से 74 पृष्ठ तक`, `पृ.`, `पृ॰`, `पृष्ठ संख्या`, Devanagari digits `०-९`, Roman/alphanumeric pages), structural/legal/scriptural locators (`volume`, `भाग`, `खंड`, `अनुच्छेद`, `धारा`, `श्लोक`), balanced parsing of nested `{{...}}` and `[[...]]` inside `|quote=` / `|pages=`, shorthand back-reference protection (`Ibid.`, `वही, 47 से 49 पृष्ठ तक`), and immunity to false positives like `S&P 500` or title year spans.
   - Scoped `wikipedia.org` exclusion checking only the primary citation target (never discarding external citations that merely wikilink an author or publisher), `{{Webarchive}}` bracketed-URL fallback, plus `Api-User-Agent` headers on every `mw.Api` request.
 
@@ -119,6 +123,10 @@ node --test "tests/unit/**/*.test.js"
 # Run only E2E tests (requires dist/DupRefFixer.js built first)
 node --test "tests/e2e/**/*.test.js"
 ```
+
+### Continuous Integration (GitHub Actions)
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pushes and pull requests to `main` (Node.js 22): builds `dist/DupRefFixer.js`, checks syntax via `node -c dist/DupRefFixer.js`, verifies `dist/DupRefFixer.js` is in sync with `src/` via `git diff --exit-code dist/DupRefFixer.js`, and runs `npm test`.
 
 ---
 

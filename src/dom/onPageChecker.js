@@ -2,6 +2,7 @@
 
 // @bundle-ignore-start
 const { OPEN_LINK, CLOSE_LINK, DRM_USER_AGENT } = require('../core/constants');
+const { consolidateDuplicateRefsInWikitext, buildFixEditSummary } = require('../core/wikitextFixer');
 const { extractRefListsFromDoc, extractDuplicatesFromDOM } = require('./domScanner');
 const { formatMwApiError, createMwApiClient } = require('../mw/apiClient');
 // @bundle-ignore-end
@@ -86,6 +87,142 @@ function findReferenceSections(doc) {
     return sections;
 }
 
+function _openInPlaceQuickFixModal(targetDoc, env, client, pageName, pageTitleClean) {
+    const existing = targetDoc.querySelector('.drm-quickfix-overlay');
+    if (existing) existing.remove();
+
+    const overlay = targetDoc.createElement('div');
+    overlay.className = 'drm-quickfix-overlay';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+
+    const box = targetDoc.createElement('div');
+    box.className = 'drm-quickfix-modal';
+
+    const header = targetDoc.createElement('div');
+    header.className = 'drm-quickfix-header';
+    const hTitle = targetDoc.createElement('strong');
+    hTitle.textContent = 'द्विरुक्त सन्दर्भ त्वरित पूर्वावलोकन एवं निस्तारण: ' + pageTitleClean;
+    const closeBtn = targetDoc.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'mw-ui-button drm-quickfix-close-btn';
+    closeBtn.textContent = 'बंद करें';
+    closeBtn.addEventListener('click', function () {
+        overlay.remove();
+    });
+    header.appendChild(hTitle);
+    header.appendChild(closeBtn);
+
+    const body = targetDoc.createElement('div');
+    body.className = 'drm-quickfix-body';
+    body.textContent = 'पृष्ठ का विकिटेक्स्ट एवं अंतर लोड हो रहा है...';
+
+    const footer = targetDoc.createElement('div');
+    footer.className = 'drm-quickfix-footer';
+    const saveBtn = targetDoc.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'mw-ui-button mw-ui-progressive drm-quickfix-save-btn';
+    saveBtn.textContent = 'संशोधन सहेजें';
+    saveBtn.disabled = true;
+    footer.appendChild(saveBtn);
+
+    box.appendChild(header);
+    box.appendChild(body);
+    box.appendChild(footer);
+    overlay.appendChild(box);
+    (targetDoc.body || targetDoc.documentElement).appendChild(overlay);
+
+    const targetTitle = pageTitleClean || pageName;
+
+    (async function () {
+        try {
+            const qData = await client.fetchPagesWikitextAndCats(targetTitle, {
+                includeCategories: false,
+                rvprop: 'content|ids|timestamp'
+            });
+            const page = (qData && qData.query && qData.query.pages) ? qData.query.pages[0] : null;
+            if (!page || page.missing || !page.revisions || !page.revisions[0]) {
+                body.textContent = 'पृष्ठ का विकिटेक्स्ट उपलब्ध नहीं है।';
+                return;
+            }
+            const realTitle = page.title || targetTitle;
+            const rev = page.revisions[0];
+            const wikitext = (rev.slots && rev.slots.main) ? rev.slots.main.content : '';
+            const analysis = consolidateDuplicateRefsInWikitext(wikitext, 'url_and_sim', 0, 'if_clean');
+            analysis.revid = rev.revid;
+            analysis.timestamp = rev.timestamp;
+
+            if (!analysis.changed) {
+                body.textContent = 'विकिटेक्स्ट में कोई एकीकरण योग्य द्विरुक्त सन्दर्भ परिवर्तन नहीं मिला (सम्भवतः सन्दर्भ भिन्न पृष्ठों या साँचों में हैं)।';
+                return;
+            }
+
+            let diffHtml = '';
+            try {
+                diffHtml = await client.compareWikitext(realTitle, analysis.newWikitext, analysis.revid);
+            } catch (cmpErr) {
+                diffHtml = '';
+            }
+
+            body.innerHTML = '';
+            const sumDiv = targetDoc.createElement('div');
+            sumDiv.style.marginBottom = '8px';
+            sumDiv.style.fontSize = '12px';
+            const sumStrong = targetDoc.createElement('strong');
+            sumStrong.textContent = 'संपादन सारांश: ';
+            const sumCode = targetDoc.createElement('code');
+            sumCode.textContent = buildFixEditSummary(analysis);
+            sumDiv.appendChild(sumStrong);
+            sumDiv.appendChild(sumCode);
+            body.appendChild(sumDiv);
+
+            const diffWrap = targetDoc.createElement('div');
+            diffWrap.className = 'drm-quickfix-diff';
+            if (diffHtml) {
+                diffWrap.innerHTML = '<table class="diff diff-contentalign-left"><colgroup><col class="diff-marker" /><col class="diff-content" /><col class="diff-marker" /><col class="diff-content" /></colgroup><tbody>' + diffHtml + '</tbody></table>';
+            } else {
+                const pre = targetDoc.createElement('pre');
+                pre.style.whiteSpace = 'pre-wrap';
+                pre.style.fontSize = '12px';
+                pre.textContent = 'एकीकृत सन्दर्भ: ' + analysis.mergedCount + (analysis.templateRemoved ? ' | रखरखाव साँचा हटाया गया' : '');
+                diffWrap.appendChild(pre);
+            }
+            body.appendChild(diffWrap);
+
+            saveBtn.disabled = false;
+            saveBtn.addEventListener('click', async function () {
+                saveBtn.disabled = true;
+                saveBtn.textContent = 'सहेजा जा रहा है...';
+                try {
+                    await client.saveFixedWikitextToPage(realTitle, analysis);
+                    saveBtn.textContent = 'सहेजा गया';
+                    if (env && typeof env.notify === 'function') {
+                        env.notify('संशोधन सफलतापूर्वक सहेजा गया।', { type: 'success' });
+                    }
+                    setTimeout(function () {
+                        try {
+                            overlay.remove();
+                            if (typeof location !== 'undefined' && typeof location.reload === 'function') {
+                                location.reload();
+                            }
+                        } catch (e) {
+                            // ignore in headless tests
+                        }
+                    }, 300);
+                } catch (saveErr) {
+                    saveBtn.disabled = false;
+                    saveBtn.textContent = 'संशोधन सहेजें';
+                    if (env && typeof env.notify === 'function') {
+                        env.notify('सहेजने में त्रुटि: ' + formatMwApiError(saveErr), { type: 'error' });
+                    }
+                }
+            });
+        } catch (err) {
+            body.textContent = 'लोड करने में त्रुटि: ' + formatMwApiError(err);
+        }
+    })();
+}
+
 function _buildOnPageDuplicateTable(targetDoc, env, client, secDups, allDuplicates, pageName, pageTitleClean, templateAlreadyPresent, isGAFA) {
     const table = targetDoc.createElement('table');
     table.className = 'wikitable duplicate-references-table';
@@ -117,6 +254,17 @@ function _buildOnPageDuplicateTable(targetDoc, env, client, secDups, allDuplicat
         : ('#Special:BlankPage/DupRef?targetpage=' + encodeURIComponent(pageTitleClean) + '&mode=fix');
     fixDirectLink.style.fontWeight = 'bold';
     headerCell.appendChild(fixDirectLink);
+
+    const quickModalLink = targetDoc.createElement('a');
+    quickModalLink.className = 'drm-onpage-quickfix-btn';
+    quickModalLink.textContent = ' [यहीं प्रीव्यू एवं ठीक करें] ';
+    quickModalLink.href = '#';
+    quickModalLink.style.fontWeight = 'bold';
+    quickModalLink.addEventListener('click', function (e) {
+        e.preventDefault();
+        _openInPlaceQuickFixModal(targetDoc, env, client, pageName, pageTitleClean);
+    });
+    headerCell.appendChild(quickModalLink);
 
     if (!templateAlreadyPresent && !isGAFA) {
         const addTemplateLink = targetDoc.createElement('a');
@@ -242,13 +390,23 @@ async function initOnPageDuplicateChecker(doc, mwEnv, apiClient) {
 
     const client = apiClient || createMwApiClient(env, DRM_USER_AGENT);
 
+    if (env && env.loader && typeof env.loader.load === 'function') {
+        env.loader.load('mediawiki.diff.styles');
+    }
     if (env && env.util && typeof env.util.addCSS === 'function') {
         env.util.addCSS(
             'li:target { border: 1px dotted red; padding: 2px; background-color: #ffcccc !important; }' +
             '.duplicate-citation-highlight { background-color: #e1eeff; }' +
             '.duplicate-citation-hover { background-color: #cce0ff; border: 1px dotted blue; }' +
             '.duplicate-references-table { width: 100%; margin-top: 1em; margin-bottom: 1em; }' +
-            '.drm-onpage-toggle { font-weight: normal; float: right; }'
+            '.drm-onpage-toggle { font-weight: normal; float: right; }' +
+            '.drm-quickfix-overlay { position:fixed; inset:0; background:rgba(0,0,0,0.45); z-index:9999; display:flex; align-items:center; justify-content:center; padding:16px; }' +
+            '.drm-quickfix-modal { background:#fff; border:1px solid #a2a9b1; border-radius:4px; max-width:900px; width:100%; max-height:85vh; display:flex; flex-direction:column; box-shadow:0 4px 16px rgba(0,0,0,0.2); }' +
+            '.drm-quickfix-header { padding:10px 14px; background:#f8f9fa; border-bottom:1px solid #c8ccd1; display:flex; justify-content:space-between; align-items:center; gap:8px; }' +
+            '.drm-quickfix-body { padding:12px 14px; overflow:auto; flex:1; }' +
+            '.drm-quickfix-diff { max-height:55vh; overflow:auto; border:1px solid #c8ccd1; padding:6px; background:#fff; }' +
+            '.drm-quickfix-diff table.diff { width:100%; font-size:12px; table-layout:fixed; word-wrap:break-word; }' +
+            '.drm-quickfix-footer { padding:10px 14px; background:#f8f9fa; border-top:1px solid #c8ccd1; display:flex; justify-content:flex-end; gap:8px; }'
         );
     }
 

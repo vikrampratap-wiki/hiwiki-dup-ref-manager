@@ -77,6 +77,12 @@ function normalizeExternalUrl(rawHref) {
     }
 }
 
+const _TRACKING_QUERY_PARAMS = new Set([
+    'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
+    'utm_id', 'utm_name', 'fbclid', 'gclid', 'dclid', 'msclkid',
+    'mc_cid', 'mc_eid', 'igshid', '_ga', '_gl', 'ref_src', 'ref_url'
+]);
+
 function normalizeUrlKey(rawUrl) {
     const norm = normalizeExternalUrl(rawUrl);
     if (!norm) return '';
@@ -84,10 +90,79 @@ function normalizeUrlKey(rawUrl) {
         const uObj = new URL(norm);
         const host = uObj.hostname.toLowerCase().replace(/^www\./, '');
         const path = _safeDecodeUriPath(uObj.pathname).replace(/\/+$/, '');
-        return host + path + uObj.search + uObj.hash;
+        let search = uObj.search;
+        if (search && search.length > 1) {
+            const kept = [];
+            uObj.searchParams.forEach(function (val, key) {
+                const lk = String(key || '').toLowerCase();
+                if (!_TRACKING_QUERY_PARAMS.has(lk) && lk.indexOf('utm_') !== 0) {
+                    kept.push(encodeURIComponent(key) + (val !== '' ? '=' + encodeURIComponent(val) : ''));
+                }
+            });
+            search = kept.length > 0 ? ('?' + kept.join('&')) : '';
+        }
+        return host + path + search + uObj.hash;
     } catch (e) {
         return norm.toLowerCase().replace(/^https?:\/\/(?:www\.)?/, '').replace(/\/+$/, '');
     }
+}
+
+function isbn10To13(isbn10) {
+    const clean = String(isbn10 || '').replace(/[\s–-]+/g, '').toUpperCase();
+    if (!/^\d{9}[\dX]$/.test(clean)) return '';
+    const body12 = '978' + clean.slice(0, 9);
+    let sum = 0;
+    for (let i = 0; i < 12; i++) {
+        const d = body12.charCodeAt(i) - 48;
+        sum += (i % 2 === 0) ? d : d * 3;
+    }
+    const check = (10 - (sum % 10)) % 10;
+    return body12 + String(check);
+}
+
+function canonicalClusterTargetKey(rawKey) {
+    if (!rawKey || typeof rawKey !== 'string') return '';
+    const k = rawKey.trim();
+    if (!k) return '';
+
+    if (k.indexOf('isbn:') === 0) {
+        const isbnVal = k.slice(5);
+        if (isbnVal.length === 10) {
+            const isbn13 = isbn10To13(isbnVal);
+            if (isbn13) return 'isbn:' + isbn13;
+        }
+        return k;
+    }
+    if (k.indexOf('doi.org/') === 0) {
+        return 'doi:' + k.slice(8).toLowerCase();
+    }
+    if (k.indexOf('dx.doi.org/') === 0) {
+        return 'doi:' + k.slice(11).toLowerCase();
+    }
+    const pmidMatch = k.match(/^(?:pubmed\.ncbi\.nlm\.nih\.gov|ncbi\.nlm\.nih\.gov\/pubmed)\/(\d{4,12})\/?$/i);
+    if (pmidMatch) {
+        return 'pmid:' + pmidMatch[1];
+    }
+    const pmcMatch = k.match(/^(?:pmc\.ncbi\.nlm\.nih\.gov\/articles|ncbi\.nlm\.nih\.gov\/pmc\/articles)\/pmc(\d{4,12})(?:\/.*)?$/i);
+    if (pmcMatch) {
+        return 'pmc:' + pmcMatch[1];
+    }
+    const arxivMatch = k.match(/^arxiv\.org\/(?:abs|pdf)\/([a-z-]+\/\d{7}|\d{4}\.\d{4,5}(?:v\d+)?)(?:\.pdf)?$/i);
+    if (arxivMatch) {
+        return 'arxiv:' + arxivMatch[1].toLowerCase();
+    }
+    const jstorMatch = k.match(/^jstor\.org\/stable\/([a-z0-9._-]+)$/i);
+    if (jstorMatch) {
+        return 'jstor:' + jstorMatch[1].toLowerCase();
+    }
+    const bibMatch = k.match(/^ui\.adsabs\.harvard\.edu\/abs\/(\d{4}[a-z0-9.&]{15})(?:\/.*)?$/i);
+    if (bibMatch) {
+        return 'bibcode:' + bibMatch[1].toLowerCase();
+    }
+    if (k.indexOf('doi:') === 0 || k.indexOf('arxiv:') === 0 || k.indexOf('jstor:') === 0 || k.indexOf('bibcode:') === 0) {
+        return k.toLowerCase();
+    }
+    return k;
 }
 
 function isGenericRootUrl(rawUrl) {
@@ -550,6 +625,8 @@ module.exports = {
     isGenericRootUrl,
     isIgnoredUrl,
     extractIdentifiersFromText,
-    extractPrimaryTargetFromWikitext
+    extractPrimaryTargetFromWikitext,
+    isbn10To13,
+    canonicalClusterTargetKey
 };
 // @bundle-ignore-end

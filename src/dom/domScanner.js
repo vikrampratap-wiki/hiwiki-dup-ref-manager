@@ -7,7 +7,8 @@ const {
     normalizeUrlKey,
     isGenericRootUrl,
     isIgnoredUrl,
-    extractIdentifiersFromText
+    extractIdentifiersFromText,
+    canonicalClusterTargetKey
 } = require('../core/urlAndIds');
 const { calculateSimilarityPct } = require('../core/similarity');
 const { extractDomDifferentiatingKey, areIntentionallyDifferentCitations } = require('../core/differentiation');
@@ -395,13 +396,15 @@ function extractDuplicatesFromDOM(rootDoc, minSimilarityPct) {
             };
 
             const diffKey = extractDomDifferentiatingKey(target.url || target.key, refObj);
-            const bucketKey = target.key + '::' + diffKey;
+            const clusterTargetKey = canonicalClusterTargetKey(target.key) || target.key;
+            const bucketKey = clusterTargetKey + '::' + diffKey;
 
             if (targetMap.has(bucketKey)) {
                 targetMap.get(bucketKey).refs.push(refObj);
             } else {
                 targetMap.set(bucketKey, {
                     targetKey: target.key,
+                    clusterTargetKey: clusterTargetKey,
                     bucketKey: bucketKey,
                     target: target,
                     refs: [refObj]

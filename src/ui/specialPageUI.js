@@ -115,6 +115,7 @@ function initUnifiedDupRefUI(initialMode, env) {
         '<div id="drm-tabs" class="drm-tabs">' +
         '<button type="button" id="drm-tab-scan" class="drm-tab-btn" data-mode="scan">१. परीक्षण एवं साँचा टैगिंग (Scanner)</button>' +
         '<button type="button" id="drm-tab-fix" class="drm-tab-btn" data-mode="fix">२. सन्दर्भ एकीकरण एवं निस्तारण (Fixer)</button>' +
+        '<button type="button" id="drm-tab-sandbox" class="drm-tab-btn" data-mode="sandbox">३. कस्टम विकिटेक्स्ट सैंडबॉक्स (Sandbox)</button>' +
         '</div>' +
 
         '<div class="drm-card">' +
@@ -283,11 +284,32 @@ function initUnifiedDupRefUI(initialMode, env) {
         '<div style="display:flex; align-items:center; gap:18px; flex-wrap:wrap; font-size:13px; margin-bottom:10px;">' +
         '<label style="cursor:pointer;"><input type="checkbox" id="drm-remove-tpl" checked /> एकीकरण होने पर रखरखाव साँचा स्वतः हटाएँ</label>' +
         '<label style="cursor:pointer;"><input type="checkbox" id="drm-remove-tpl-if-clean" /> यदि कोई द्विरुक्त शेष न हो तो भी साँचा हटाएँ</label>' +
+        '<label style="cursor:pointer;"><input type="checkbox" id="drm-use-rp" /> भिन्न पृष्ठों वाले समान स्रोत को <code>{{rp}}</code> साँचे से जोड़ें (वैकल्पिक)</label>' +
         '</div>' +
 
         '<div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">' +
         '<button id="drm-fix-start-btn" type="button" class="mw-ui-button mw-ui-progressive" style="padding:7px 18px; cursor:pointer; font-weight:bold;">एकीकरण प्रक्रिया प्रारंभ करें</button>' +
         '<button id="drm-save-all-btn" type="button" class="mw-ui-button" style="padding:7px 14px; cursor:pointer; font-weight:bold; background:#e8f2f8; border-color:#3366cc; color:#3366cc; display:none;">सभी परीक्षित संशोधनों को क्रमशः सहेजें</button>' +
+        '</div>' +
+        '</div>' +
+
+        '<div id="drm-panel-sandbox" style="display:none;">' +
+        '<p style="margin:0 0 8px 0; font-size:12px; color:#54595d;">किसी भी लेख का कच्चा विकिटेक्स्ट यहाँ पेस्ट करें और बिना किसी विकिपिडिया संपादन के ऑफ़लाइन परीक्षण करें:</p>' +
+        '<div style="display:flex; gap:12px; flex-wrap:wrap; margin-bottom:8px;">' +
+        '<div style="flex:1; min-width:280px;">' +
+        '<label class="drm-label">इनपुट विकिटेक्स्ट:</label>' +
+        '<textarea id="drm-sandbox-input" rows="7" style="width:100%; font-family:monospace; font-size:12px; padding:8px; box-sizing:border-box; border:1px solid #a2a9b1; border-radius:3px;" placeholder="यहाँ <ref>...</ref> युक्त विकिटेक्स्ट पेस्ट करें..."></textarea>' +
+        '</div>' +
+        '<div style="flex:1; min-width:280px;">' +
+        '<label class="drm-label">परिणाम (एकीकृत विकिटेक्स्ट):</label>' +
+        '<textarea id="drm-sandbox-output" rows="7" readonly style="width:100%; font-family:monospace; font-size:12px; padding:8px; box-sizing:border-box; border:1px solid #c8ccd1; background:#f8f9fa; border-radius:3px;" placeholder="परीक्षण के बाद नया विकिटेक्स्ट यहाँ दिखेगा..."></textarea>' +
+        '</div>' +
+        '</div>' +
+        '<div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">' +
+        '<button id="drm-sandbox-run-btn" type="button" class="mw-ui-button mw-ui-progressive" style="padding:6px 16px; cursor:pointer; font-weight:bold;">सैंडबॉक्स परीक्षण चलाएँ</button>' +
+        '<button id="drm-sandbox-copy-btn" type="button" class="mw-ui-button" style="padding:6px 12px; cursor:pointer;" disabled>परिणाम कॉपी करें</button>' +
+        '<label style="cursor:pointer; font-size:12px;"><input type="checkbox" id="drm-sandbox-use-rp" /> <code>{{rp}}</code> साँचा मोड</label>' +
+        '<span id="drm-sandbox-stats" style="font-size:12px; color:#54595d;"></span>' +
         '</div>' +
         '</div>' +
 
@@ -350,12 +372,54 @@ function initUnifiedDupRefUI(initialMode, env) {
         }
     }
 
+    const DRAFT_STORAGE_KEY = 'drm_hiwiki_draft_v1';
+
+    function saveDraftToSession() {
+        try {
+            const store = (env && env.sessionStorage) || win.sessionStorage;
+            if (!store || typeof store.setItem !== 'function') return;
+            store.setItem(DRAFT_STORAGE_KEY, JSON.stringify({
+                boxA: $j('#drm-input-a').val() || '',
+                boxB: $j('#drm-input-b').val() || '',
+                mode: state.activeMode
+            }));
+        } catch (e) {
+            // ignore storage quota/security errors
+        }
+    }
+
+    function clearDraftFromSession() {
+        try {
+            const store = (env && env.sessionStorage) || win.sessionStorage;
+            if (store && typeof store.removeItem === 'function') {
+                store.removeItem(DRAFT_STORAGE_KEY);
+            }
+        } catch (e) {
+            // ignore
+        }
+    }
+
+    function loadDraftFromSession() {
+        try {
+            const store = (env && env.sessionStorage) || win.sessionStorage;
+            if (!store || typeof store.getItem !== 'function') return null;
+            const raw = store.getItem(DRAFT_STORAGE_KEY);
+            if (!raw) return null;
+            return JSON.parse(raw);
+        } catch (e) {
+            return null;
+        }
+    }
+
     function updateCounts() {
         const countA = ($j('#drm-input-a').val() || '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean).length;
         const countB = ($j('#drm-input-b').val() || '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean).length;
         $j('#drm-count-a').text(countA);
         $j('#drm-count-b').text(countB);
         $j('#drm-seen-count').text(state.globalSeenPages.size);
+        if (!isInitializing) {
+            saveDraftToSession();
+        }
     }
 
     function removeDiffRowFor($row) {
@@ -372,7 +436,7 @@ function initUnifiedDupRefUI(initialMode, env) {
         const $tbody = $j('#drm-results-tbody');
         const totalRows = $tbody.find('tr.drm-result-row').length;
         const doneRows = $tbody.find('tr.drm-result-row[data-done="1"]').length;
-        const pendingFixRows = $tbody.find('tr.drm-result-row[data-row-type="fix"][data-done="0"]').length;
+        const pendingFixRows = $tbody.find('tr.drm-result-row[data-row-type="fix"][data-done="0"] .drm-single-save-btn:not(:disabled)').length;
         const pendingScanRows = $tbody.find('tr.drm-result-row[data-row-type="scan"][data-done="0"] .drm-single-tag-btn').length;
 
         $j('#drm-clear-done-rows-btn').prop('disabled', state.isBusy || doneRows === 0);
@@ -408,14 +472,21 @@ function initUnifiedDupRefUI(initialMode, env) {
         if (state.activeMode === 'scan') {
             $j('#drm-panel-scan').show();
             $j('#drm-panel-fix').hide();
+            $j('#drm-panel-sandbox').hide();
             $j('#drm-step3-title').text('तृतीय चरण: परीक्षण एवं साँचा टैगिंग नियंत्रण');
             if (!sourceTypeUserTouched && $j('#drm-source-type').val() === 'dupcat1' && !state.loaderPagination.queryKey) {
                 isProgrammaticSourceSwitch = true;
                 $j('#drm-source-type').val('allpages').trigger('change');
                 isProgrammaticSourceSwitch = false;
             }
+        } else if (state.activeMode === 'sandbox') {
+            $j('#drm-panel-scan').hide();
+            $j('#drm-panel-fix').hide();
+            $j('#drm-panel-sandbox').show();
+            $j('#drm-step3-title').text('तृतीय चरण: कस्टम विकिटेक्स्ट सैंडबॉक्स (ड्राई-रन परीक्षण)');
         } else {
             $j('#drm-panel-scan').hide();
+            $j('#drm-panel-sandbox').hide();
             $j('#drm-panel-fix').show();
             $j('#drm-step3-title').text('तृतीय चरण: सन्दर्भ एकीकरण एवं निस्तारण नियंत्रण');
             if (!sourceTypeUserTouched && $j('#drm-source-type').val() === 'allpages' && !state.loaderPagination.queryKey) {
@@ -423,6 +494,9 @@ function initUnifiedDupRefUI(initialMode, env) {
                 $j('#drm-source-type').val('dupcat1').trigger('change');
                 isProgrammaticSourceSwitch = false;
             }
+        }
+        if (!isInitializing) {
+            saveDraftToSession();
         }
         updateControlsState();
     }
@@ -479,8 +553,16 @@ function initUnifiedDupRefUI(initialMode, env) {
     isInitializing = false;
 
     const urlTarget = getParamVal('targetpage');
+    const restoredDraft = loadDraftFromSession();
     if (urlTarget) {
         $j('#drm-input-a').val(urlTarget);
+        updateCounts();
+    } else if (restoredDraft) {
+        if (restoredDraft.boxA) $j('#drm-input-a').val(restoredDraft.boxA);
+        if (restoredDraft.boxB) $j('#drm-input-b').val(restoredDraft.boxB);
+        if (restoredDraft.mode && !getParamVal('mode')) {
+            switchMode(restoredDraft.mode);
+        }
         updateCounts();
     }
 
@@ -686,6 +768,7 @@ function initUnifiedDupRefUI(initialMode, env) {
         $j('#drm-input-a').val('');
         $j('#drm-input-b').val('');
         updateCounts();
+        clearDraftFromSession();
     });
 
     $j('#drm-restore-b').on('click', function () {
@@ -738,8 +821,9 @@ function initUnifiedDupRefUI(initialMode, env) {
         $j('#drm-log').html('<em style="color:#72777d;">प्रणाली लॉग साफ़ कर दिया गया है...</em>');
     });
 
-    function copyTextWithFallback(text) {
+    function copyTextWithFallback(text, successMsg) {
         const nav = (env && env.navigator) || win.navigator || (typeof navigator !== 'undefined' ? navigator : null);
+        const okMsg = successMsg || 'विकिटेक्स्ट प्रतिवेदन कॉपी कर लिया गया है।';
 
         function tryTextareaCopy() {
             try {
@@ -760,10 +844,10 @@ function initUnifiedDupRefUI(initialMode, env) {
 
         if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
             nav.clipboard.writeText(text).then(function () {
-                notify('विकिटेक्स्ट प्रतिवेदन कॉपी कर लिया गया है।', { type: 'success' });
+                notify(okMsg, { type: 'success' });
             }).catch(function () {
                 if (tryTextareaCopy()) {
-                    notify('विकिटेक्स्ट प्रतिवेदन कॉपी कर लिया गया है।', { type: 'success' });
+                    notify(okMsg, { type: 'success' });
                 } else {
                     notify('क्लिपबोर्ड पर कॉपी करने में त्रुटि हुई।', { type: 'error' });
                 }
@@ -772,11 +856,68 @@ function initUnifiedDupRefUI(initialMode, env) {
         }
 
         if (tryTextareaCopy()) {
-            notify('विकिटेक्स्ट प्रतिवेदन कॉपी कर लिया गया है।', { type: 'success' });
+            notify(okMsg, { type: 'success' });
         } else {
             notify('क्लिपबोर्ड पर कॉपी करने में त्रुटि हुई।', { type: 'error' });
         }
     }
+
+    function _runSafeFixAnalysis(wikitext, matchRule, minSimPct, removeTpl, removeTplIfClean, useRp, selectedClusterIndices) {
+        const opts = { useRpTemplate: Boolean(useRp) };
+        if (selectedClusterIndices !== undefined) {
+            opts.selectedClusterIndices = selectedClusterIndices;
+        }
+        // Safe template removal: never pass 'always'; remove on 0 merges only if removeTplIfClean is checked,
+        // or when merges/collapses occurred and removeTpl is checked (both strictly gated by !hasRemainingDuplicates).
+        let analysis = consolidateDuplicateRefsInWikitext(
+            wikitext,
+            matchRule,
+            minSimPct,
+            removeTplIfClean ? 'if_clean' : false,
+            opts
+        );
+        if (!removeTplIfClean && removeTpl && (analysis.mergedCount > 0 || analysis.collapsedRepeatCount > 0) && !analysis.hasRemainingDuplicates) {
+            analysis = consolidateDuplicateRefsInWikitext(wikitext, matchRule, minSimPct, 'if_clean', opts);
+        }
+        return analysis;
+    }
+
+    $j('#drm-use-rp').on('change', function () {
+        $j('#drm-sandbox-use-rp').prop('checked', $j(this).is(':checked'));
+    });
+
+    $j('#drm-sandbox-run-btn').on('click', function () {
+        const inputText = $j('#drm-sandbox-input').val() || '';
+        if (!inputText.trim()) {
+            notify('कृपया परीक्षण के लिए विकिटेक्स्ट दर्ज करें।', { type: 'warn' });
+            $j('#drm-sandbox-input').focus();
+            return;
+        }
+        const matchRule = $j('#drm-match-rule').val() || 'url_and_sim';
+        let minSimPct = parseInt($j('#drm-min-sim').val(), 10);
+        if (isNaN(minSimPct)) minSimPct = 0;
+        const removeTpl = $j('#drm-remove-tpl').is(':checked');
+        const removeTplIfClean = $j('#drm-remove-tpl-if-clean').is(':checked');
+        const useRp = $j('#drm-sandbox-use-rp').is(':checked');
+
+        const res = _runSafeFixAnalysis(inputText, matchRule, minSimPct, removeTpl, removeTplIfClean, useRp);
+        $j('#drm-sandbox-output').val(res.newWikitext);
+        $j('#drm-sandbox-copy-btn').prop('disabled', !res.changed);
+        if (res.changed) {
+            $j('#drm-sandbox-stats').html(
+                '<span style="color:#14866d; font-weight:bold;">' + esc(buildFixShortNote(res)) + '</span>' +
+                ' | <small>सारांश: <code>' + esc(buildFixEditSummary(res)) + '</code></small>'
+            );
+        } else {
+            $j('#drm-sandbox-stats').html('<span style="color:#54595d;">कोई द्विरुक्त सन्दर्भ परिवर्तन नहीं मिला।</span>');
+        }
+    });
+
+    $j('#drm-sandbox-copy-btn').on('click', function () {
+        const outText = $j('#drm-sandbox-output').val() || '';
+        if (!outText) return;
+        copyTextWithFallback(outText, 'सैंडबॉक्स परिणामी विकिटेक्स्ट कॉपी कर लिया गया है।');
+    });
 
     $j('#drm-copy-report-btn').on('click', function () {
         const keys = Object.keys(state.scanResultsStore);
@@ -835,7 +976,10 @@ function initUnifiedDupRefUI(initialMode, env) {
             const labelHtml = (d.url && /^https?:\/\//i.test(d.url))
                 ? '<a href="' + esc(d.url) + '" target="_blank" rel="noopener noreferrer" style="word-break:break-all;">' + esc(d.url) + '</a>'
                 : '<code style="word-break:break-all;">' + esc(d.key || d.url || '') + '</code>';
-            detailsHtml += '<li style="margin-bottom:3px;">' + labelHtml + ' — क्रमांक: ' + refBadges + '</li>';
+            const lowSimWarn = (state.currentMinSimPct === 0 && typeof d.minSim === 'number' && d.minSim < 40)
+                ? ' <span class="drm-lowsim-warn" style="color:#ac6600; background:#fef6e7; border:1px solid #fc3; border-radius:2px; padding:1px 5px; font-size:11px; font-weight:bold;">⚠ कम समानता (' + esc(d.minSim) + '%)</span>'
+                : '';
+            detailsHtml += '<li style="margin-bottom:3px;">' + labelHtml + ' — क्रमांक: ' + refBadges + lowSimWarn + '</li>';
         }
         detailsHtml += '</ul>';
 
@@ -861,32 +1005,51 @@ function initUnifiedDupRefUI(initialMode, env) {
         upsertTableRow(pageTitle, 'scan', detailsHtml, statusHtml, actionHtml, isDone);
     }
 
-    function addFixResultRow(pageTitle, res, isSavedNow) {
-        let detailsHtml = '';
-        if (res.details.length > 0) {
-            detailsHtml = '<ul style="margin:0; padding-left:18px;">';
+    function buildFixDetailsHtml(res, isSavedNow) {
+        if (res.details && res.details.length > 0) {
+            let detailsHtml = '<ul style="margin:0; padding-left:18px;">';
             for (let i = 0; i < res.details.length; i++) {
                 const d = res.details[i];
-                detailsHtml += '<li><code>name="' + esc(d.refName) + '"</code> — ' + d.count + ' सन्दर्भ एकीकृत (' + esc(d.url) + ')</li>';
+                const cIdx = typeof d.clusterIndex === 'number' ? d.clusterIndex : i;
+                const isChecked = d.selected !== false;
+                const chkHtml = isSavedNow
+                    ? ''
+                    : '<input type="checkbox" class="drm-cluster-chk" data-cluster-index="' + esc(cIdx) + '"' + (isChecked ? ' checked' : '') + ' style="margin-right:5px; cursor:pointer;" />';
+                const rpBadge = d.isRpCluster ? ' <span style="color:#3366cc; font-size:11px; font-weight:bold;">({{rp}})</span>' : '';
+                const ldrBadge = d.isLdrMatch ? ' <span style="color:#14866d; font-size:11px; font-weight:bold;">(LDR)</span>' : '';
+                const minSimVal = typeof d.minSimPct === 'number' ? d.minSimPct : null;
+                const effectiveMinSim = typeof res.minSimPct === 'number' ? res.minSimPct : state.currentMinSimPct;
+                const simWarnBadge = (effectiveMinSim === 0 && minSimVal !== null && minSimVal < 40)
+                    ? ' <span class="drm-lowsim-warn" style="color:#ac6600; background:#fef6e7; border:1px solid #fc3; border-radius:2px; padding:1px 5px; font-size:11px; font-weight:bold;">⚠ कम समानता (' + esc(minSimVal) + '%)</span>'
+                    : '';
+                detailsHtml += '<li style="' + (isChecked ? '' : 'opacity:0.55; ') + 'margin-bottom:2px;"><label style="cursor:pointer;">' +
+                    chkHtml + '<code>name="' + esc(d.refName) + '"</code> — ' + d.count + ' सन्दर्भ एकीकृत (' + esc(d.url) + ')' +
+                    rpBadge + ldrBadge + simWarnBadge + '</label></li>';
             }
             if (res.collapsedRepeatCount > 0) {
                 detailsHtml += '<li>' + res.collapsedRepeatCount + ' लगातार दोहराए गए नामित सन्दर्भ टैग हटाए गए</li>';
             }
             detailsHtml += '</ul>';
-        } else if (res.collapsedRepeatCount > 0) {
-            detailsHtml = '<span>' + res.collapsedRepeatCount + ' लगातार दोहराए गए नामित सन्दर्भ टैग हटाए गए</span>';
-        } else {
-            detailsHtml = '<span>कोई द्विरुक्त सन्दर्भ नहीं (केवल रखरखाव साँचा विलोपन)</span>';
+            return detailsHtml;
         }
+        if (res.collapsedRepeatCount > 0) {
+            return '<span>' + res.collapsedRepeatCount + ' लगातार दोहराए गए नामित सन्दर्भ टैग हटाए गए</span>';
+        }
+        return '<span>कोई द्विरुक्त सन्दर्भ नहीं (केवल रखरखाव साँचा विलोपन)</span>';
+    }
+
+    function addFixResultRow(pageTitle, res, isSavedNow) {
+        const detailsHtml = buildFixDetailsHtml(res, isSavedNow);
 
         const statusHtml = res.templateRemoved
             ? '<span style="color:#14866d; font-weight:bold;">साँचा हटाया गया</span>'
             : '<span style="color:#72777d;">लागू नहीं</span>';
 
+        const canSave = Boolean(res.changed);
         const actionHtml = isSavedNow
             ? buildDoneCell(pageTitle, 'संशोधन सहेजा गया')
             : '<div style="display:flex; flex-direction:column; gap:4px; align-items:center;">' +
-              '<button type="button" class="mw-ui-button mw-ui-progressive drm-single-save-btn" style="padding:4px 10px; font-size:12px; cursor:pointer; width:100%;">संशोधन सहेजें</button>' +
+              '<button type="button" class="mw-ui-button mw-ui-progressive drm-single-save-btn"' + (canSave ? '' : ' disabled') + ' style="padding:4px 10px; font-size:12px; cursor:pointer; width:100%;">संशोधन सहेजें</button>' +
               '<div style="display:flex; gap:4px; width:100%; justify-content:center;">' +
               '<button type="button" class="mw-ui-button drm-diff-preview-btn" style="padding:2px 8px; font-size:11px; cursor:pointer; flex:1;">अंतर देखें</button>' +
               '<button type="button" class="mw-ui-button drm-remove-row-btn" style="padding:2px 8px; font-size:11px; cursor:pointer;">हटाएँ</button>' +
@@ -895,6 +1058,52 @@ function initUnifiedDupRefUI(initialMode, env) {
 
         upsertTableRow(pageTitle, 'fix', detailsHtml, statusHtml, actionHtml, isSavedNow);
     }
+
+    $j('#drm-results-tbody').on('change', '.drm-cluster-chk', function () {
+        const $row = $j(this).closest('tr.drm-result-row');
+        const title = $row.attr('data-title');
+        const stored = state.getFixResult(title);
+        if (!stored || !stored.origWikitext) return;
+
+        const selectedIndices = [];
+        $row.find('.drm-cluster-chk:checked').each(function () {
+            const idxVal = parseInt($j(this).attr('data-cluster-index'), 10);
+            if (!isNaN(idxVal)) selectedIndices.push(idxVal);
+        });
+
+        const updated = _runSafeFixAnalysis(
+            stored.origWikitext,
+            stored.matchRule,
+            stored.minSimPct,
+            stored.removeTpl,
+            stored.removeTplIfClean,
+            stored.useRp,
+            selectedIndices
+        );
+        updated.revid = stored.revid;
+        updated.timestamp = stored.timestamp;
+        updated.origWikitext = stored.origWikitext;
+        updated.matchRule = stored.matchRule;
+        updated.minSimPct = stored.minSimPct;
+        updated.removeTpl = stored.removeTpl;
+        updated.removeTplIfClean = stored.removeTplIfClean;
+        updated.useRp = stored.useRp;
+
+        delete updated.cachedDiffHtml;
+        removeDiffRowFor($row);
+        $row.find('.drm-diff-preview-btn').text('अंतर देखें');
+
+        state.setFixResult(title, updated);
+
+        $row.find('td').eq(1).html(buildFixDetailsHtml(updated, false));
+        $row.find('td').eq(2).html(
+            updated.templateRemoved
+                ? '<span style="color:#14866d; font-weight:bold;">साँचा हटाया गया</span>'
+                : '<span style="color:#72777d;">लागू नहीं</span>'
+        );
+        $row.find('.drm-single-save-btn').prop('disabled', !updated.changed);
+        updateControlsState();
+    });
 
     $j('#drm-results-tbody').on('click', '.drm-remove-row-btn', function () {
         const $row = $j(this).closest('tr.drm-result-row');
@@ -1515,6 +1724,7 @@ function initUnifiedDupRefUI(initialMode, env) {
         const delaySec = parseInt($j('#drm-delay').val(), 10) || 4;
         const removeTpl = $j('#drm-remove-tpl').is(':checked');
         const removeTplIfClean = $j('#drm-remove-tpl-if-clean').is(':checked');
+        const useRp = $j('#drm-use-rp').is(':checked');
 
         state.isStopRequested = false;
         setBusyState(true);
@@ -1557,19 +1767,15 @@ function initUnifiedDupRefUI(initialMode, env) {
                 const rev = page.revisions[0];
                 const wikitext = (rev.slots && rev.slots.main) ? rev.slots.main.content : '';
 
-                // Safe template removal: never pass 'always'; remove on 0 merges only if removeTplIfClean is checked,
-                // or when merges/collapses occurred and removeTpl is checked (both strictly gated by !hasRemainingDuplicates).
-                let analysis = consolidateDuplicateRefsInWikitext(
-                    wikitext,
-                    matchRule,
-                    minSimPct,
-                    removeTplIfClean ? 'if_clean' : false
-                );
-                if (!removeTplIfClean && removeTpl && (analysis.mergedCount > 0 || analysis.collapsedRepeatCount > 0) && !analysis.hasRemainingDuplicates) {
-                    analysis = consolidateDuplicateRefsInWikitext(wikitext, matchRule, minSimPct, 'if_clean');
-                }
+                const analysis = _runSafeFixAnalysis(wikitext, matchRule, minSimPct, removeTpl, removeTplIfClean, useRp);
                 analysis.revid = rev.revid;
                 analysis.timestamp = rev.timestamp;
+                analysis.origWikitext = wikitext;
+                analysis.matchRule = matchRule;
+                analysis.minSimPct = minSimPct;
+                analysis.removeTpl = removeTpl;
+                analysis.removeTplIfClean = removeTplIfClean;
+                analysis.useRp = useRp;
 
                 const wpNote = analysis.skippedWikipediaRefs > 0
                     ? ' (wikipedia.org के ' + analysis.skippedWikipediaRefs + ' सन्दर्भ बाहर रखे गए)'

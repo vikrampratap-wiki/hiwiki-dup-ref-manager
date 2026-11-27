@@ -1,0 +1,36 @@
+name: CI Build and Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build single-file Gadget bundle
+        run: npm run build
+
+      - name: Syntax check dist bundle
+        run: node -c dist/DupRefFixer.js
+
+      - name: Verify dist bundle matches committed file
+        run: git diff --exit-code dist/DupRefFixer.js
+
+      - name: Run full test suite
+        run: npm test

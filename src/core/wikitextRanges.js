@@ -4,7 +4,7 @@
 const { OPEN_TPL, CLOSE_TPL } = require('./constants');
 // @bundle-ignore-end
 
-const _IGNORED_TAG_RE = /^<(nowiki|pre|syntaxhighlight|source|code|math|timeline|templatedata|noinclude|includeonly|onlyinclude)(?=[\s>/])/i;
+const _IGNORED_TAG_RE = /^<(nowiki|pre|syntaxhighlight|source|code|math|timeline|templatedata|noinclude|includeonly|onlyinclude|score|graph|mapframe|hiero|ce|chem)(?=[\s>/])/i;
 const _REFLIST_START_RE = /\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:reflist|टिप्पणीसूची|सन्दर्भसूची|संदर्भसूची|notelist|सन्दर्भ|संदर्भ)(?=[\s|}]|<!--)/gi;
 
 function _findOpeningTagEnd(text, scanStart) {
