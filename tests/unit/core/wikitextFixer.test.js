@@ -362,3 +362,64 @@ test('Proactive v6.1: never merges 47 से 49 पृष्ठ तक / 49 स�
     assert.equal(qualityRes.mergedCount, 1);
     assert.ok(qualityRes.newWikitext.includes('{{cite news|url=https://news.example.org/story'));
 });
+
+test('Canonical selection v6.5: prefers standard citation template over bare URL, prefers richer metadata & syntax cleanliness, preserves meaningful name, and safely enriches missing fields', () => {
+    const { scoreCitationReferenceQuality } = require('../../../src/core/templateOps');
+
+    // 1. Bare URL first -> Hindi standard template {{समाचार सन्दर्भ}} chosen as canonical, meaningful name preserved over auto_1, and missing archive-url + access-date imported safely
+    const wt1 = [
+        'क<ref name="auto_1">https://patrika.example.in/news/99</ref>',
+        'ख<ref>{{cite web|url=https://patrika.example.in/news/99|title=बजट सत्र|archive-url=https://web.archive.org/web/20250101/https://patrika.example.in/news/99|access-date=2025-02-01}}</ref>',
+        'ग<ref name="Patrika_Budget_2025">{{समाचार सन्दर्भ|यूआरएल=https://patrika.example.in/news/99|शीर्षक=बजट सत्र की घोषणा|लेखक=रमेश शर्मा|तिथि=2025-01-15|समाचारपत्र=दैनिक पत्रिका}}</ref>',
+        'घ<ref name="auto_1" />'
+    ].join('\n');
+
+    const res1 = consolidateDuplicateRefsInWikitext(wt1, 'url_and_sim', 0, false);
+    assert.equal(res1.changed, true);
+    assert.equal(res1.mergedCount, 2);
+    assert.equal(res1.details[0].refName, 'Patrika_Budget_2025');
+    assert.equal(res1.details[0].canonicalUpgraded, true);
+    assert.ok(res1.details[0].enrichedFields.includes('archive-url'));
+    assert.ok(res1.details[0].enrichedFields.includes('access-date'));
+    assert.ok(
+        res1.newWikitext.includes('<ref name="Patrika_Budget_2025">{{समाचार सन्दर्भ|यूआरएल=https://patrika.example.in/news/99|शीर्षक=बजट सत्र की घोषणा|लेखक=रमेश शर्मा|तिथि=2025-01-15|समाचारपत्र=दैनिक पत्रिका|archive-url=https://web.archive.org/web/20250101/https://patrika.example.in/news/99|access-date=2025-02-01}}</ref>'),
+        'Canonical template must preserve existing Hindi fields and safely import missing archive-url and access-date'
+    );
+    assert.equal((res1.newWikitext.match(/<ref name="Patrika_Budget_2025" \/>/g) || []).length, 3);
+    assert.ok(!res1.newWikitext.includes('name="auto_1"'));
+
+    // 2. Clean error-free citation beats longer broken template (unclosed braces / stray pipes / invalid ISBN)
+    const wtBrokenVsClean = [
+        'अ<ref>{{cite web|url=https://clean.example.org/post|title=बहुत लंबा पर टूटा सन्दर्भ |||=गड़बड़ |isbn=123456 {{broken_nested}}</ref>',
+        'ब<ref>{{cite web|url=https://clean.example.org/post|title=साफ़ व त्रुटिहीन शीर्षक|date=2025-01-10}}</ref>'
+    ].join('\n');
+    const brokenScore = scoreCitationReferenceQuality({
+        content: '{{cite web|url=https://clean.example.org/post|title=बहुत लंबा पर टूटा सन्दर्भ |||=गड़बड़ |isbn=123456 {{broken_nested}}',
+        fullRaw: '<ref>...</ref>'
+    });
+    const cleanScore = scoreCitationReferenceQuality({
+        content: '{{cite web|url=https://clean.example.org/post|title=साफ़ व त्रुटिहीन शीर्षक|date=2025-01-10}}',
+        fullRaw: '<ref>...</ref>'
+    });
+    assert.ok(cleanScore > brokenScore, 'Clean citation must score higher than broken-syntax citation');
+
+    const resBroken = consolidateDuplicateRefsInWikitext(wtBrokenVsClean, 'url_and_sim', 0, false);
+    assert.equal(resBroken.mergedCount, 1);
+    assert.ok(resBroken.newWikitext.includes('|title=साफ़ व त्रुटिहीन शीर्षक|date=2025-01-10}}'));
+
+    // 3. Fills empty placeholder slots (|archive-url=|date=) in-place instead of creating duplicate CS1 params, and harvests {{Webarchive}} from plain-link donor
+    const wtSlots = [
+        'एक<ref>{{cite web|url=https://slot.example.org/a|title=मुख्य शीर्षक|archive-url= |date=}}</ref>',
+        'दो<ref>[https://slot.example.org/a शीर्षक] {{Webarchive|url=https://web.archive.org/web/20240505/https://slot.example.org/a|date=2024-05-05}}</ref>',
+        'तीन<ref>{{cite web|url=https://slot.example.org/a|title=दूसरा शीर्षक|date=2024-04-01|isbn=INVALID_ISBN}}</ref>'
+    ].join('\n');
+    const resSlots = consolidateDuplicateRefsInWikitext(wtSlots, 'url_and_sim', 0, false);
+    assert.equal(resSlots.mergedCount, 2);
+    assert.ok(resSlots.newWikitext.includes('|title=मुख्य शीर्षक|'));
+    assert.ok(!resSlots.newWikitext.includes('दूसरा शीर्षक'), 'Existing canonical title must never be overwritten');
+    assert.ok(!resSlots.newWikitext.includes('INVALID_ISBN'), 'Invalid donor ISBN must be rejected');
+    assert.equal((resSlots.newWikitext.match(/archive-url=/g) || []).length, 1, 'Must fill empty archive-url slot without creating duplicate param');
+    assert.equal((resSlots.newWikitext.match(/\|date=/g) || []).length, 1, 'Must fill empty date slot without creating duplicate param');
+    assert.ok(resSlots.newWikitext.includes('https://web.archive.org/web/20240505/https://slot.example.org/a'));
+    assert.ok(resSlots.newWikitext.includes('2024-04-01'));
+});

@@ -373,4 +373,94 @@ describe('Tier 5 — UI, DOM, Cache & On-Page Adversarial Regressions (Bundled d
             spEnv.destroy();
         }
     });
+
+    it('v6.5 Visual Diff E2E across Review Mode and On-Page QuickFix Modal renders purple ^ shift-up badges, tooltips & legend while preserving red/green merges', async () => {
+        const pageWikitext = [
+            'क<ref name="auto_x">https://v65.example.org/dup</ref>',
+            'ख<ref>{{cite web|url=https://v65.example.org/mid|title=मध्य सन्दर्भ}}</ref>',
+            'ग<ref name="MainV65">{{cite news|url=https://v65.example.org/dup|title=मुख्य सन्दर्भ|author=राजीव शर्मा|newspaper=नवभारत|publisher=नवभारत प्रकाशन}}</ref>',
+            'घ<ref>{{cite web|url=https://v65.example.org/dup|title=मुख्य सन्दर्भ|archive-url=https://web.archive.org/web/2025/https://v65.example.org/dup|date=2025-03-01}}</ref>',
+            'ङ<ref>{{cite web|url=https://v65.example.org/down|title=नीचे का सन्दर्भ}}</ref>',
+            '== सन्दर्भ ==',
+            '{{Reflist}}'
+        ].join(' ');
+
+        const oldParsed = [
+            '<div class="mw-parser-output">',
+            '<p>प्रथम<sup class="reference"><a href="#cite_note-1">[1]</a></sup> द्वितीय<sup class="reference"><a href="#cite_note-2">[2]</a></sup>।</p>',
+            '<p>तृतीय<sup class="reference"><a href="#cite_note-3">[3]</a></sup> चतुर्थ<sup class="reference"><a href="#cite_note-4">[4]</a></sup>।</p>',
+            '<p>पंचम<sup class="reference"><a href="#cite_note-5">[5]</a></sup>।</p>',
+            '<div class="mw-heading mw-heading2"><h2 id="सन्दर्भ">सन्दर्भ</h2></div>',
+            '<div class="reflist"><ol class="references">',
+            '<li id="cite_note-1"><span class="reference-text"><a href="https://v65.example.org/dup">https://v65.example.org/dup</a></span></li>',
+            '<li id="cite_note-2"><span class="reference-text"><a href="https://v65.example.org/mid">मध्य सन्दर्भ</a></span></li>',
+            '<li id="cite_note-3"><span class="reference-text"><a href="https://v65.example.org/dup">मुख्य सन्दर्भ</a></span></li>',
+            '<li id="cite_note-4"><span class="reference-text"><a href="https://v65.example.org/dup">मुख्य सन्दर्भ पुरालेख</a></span></li>',
+            '<li id="cite_note-5"><span class="reference-text"><a href="https://v65.example.org/down">नीचे का सन्दर्भ</a></span></li>',
+            '</ol></div></div>'
+        ].join('');
+
+        const newParsed = [
+            '<div class="mw-parser-output">',
+            '<p>प्रथम<sup class="reference"><a href="#cite_note-MainV65-1">[1]</a></sup> द्वितीय<sup class="reference"><a href="#cite_note-2">[2]</a></sup>।</p>',
+            '<p>तृतीय<sup class="reference"><a href="#cite_note-MainV65-1">[1]</a></sup> चतुर्थ<sup class="reference"><a href="#cite_note-MainV65-1">[1]</a></sup>।</p>',
+            '<p>पंचम<sup class="reference"><a href="#cite_note-5">[3]</a></sup>।</p>',
+            '<div class="mw-heading mw-heading2"><h2 id="सन्दर्भ">सन्दर्भ</h2></div>',
+            '<div class="reflist"><ol class="references">',
+            '<li id="cite_note-MainV65-1"><span class="mw-cite-backlink"><a>↑</a> <a>^</a> <a>^</a></span> <span class="reference-text"><a href="https://v65.example.org/dup">मुख्य सन्दर्भ</a> (पुरालेख)</span></li>',
+            '<li id="cite_note-2"><span class="reference-text"><a href="https://v65.example.org/mid">मध्य सन्दर्भ</a></span></li>',
+            '<li id="cite_note-5"><span class="reference-text"><a href="https://v65.example.org/down">नीचे का सन्दर्भ</a></span></li>',
+            '</ol></div></div>'
+        ].join('');
+
+        const artEnv = bootArticlePage({
+            title: 'Visual_ShiftUp_Article',
+            parsedHtml: oldParsed,
+            pages: {
+                Visual_ShiftUp_Article: { wikitext: pageWikitext, parsedHtml: oldParsed }
+            }
+        });
+        const OrigArtApi = artEnv.mw.Api;
+        artEnv.mw.Api = function (opts) {
+            const inner = new OrigArtApi(opts);
+            const origPost = inner.post.bind(inner);
+            inner.post = function (params, ajaxOpts) {
+                if (params && params.action === 'parse' && params.text !== undefined) {
+                    const isNew = String(params.text || '').includes('MainV65" />');
+                    return Promise.resolve({ parse: { text: isNew ? newParsed : oldParsed } });
+                }
+                return origPost(params, ajaxOpts);
+            };
+            return inner;
+        };
+
+        try {
+            artEnv.document.querySelector('.drm-onpage-quickfix-btn').click();
+            await artEnv.waitFor(() => Boolean(artEnv.document.querySelector('.drm-quickfix-tab-visual')));
+
+            // Quickfix modal shows canonical selection & enrichment metadata bar
+            const canonInfo = artEnv.document.querySelector('.drm-quickfix-canonical-info');
+            assert.ok(canonInfo, 'On-page quickfix modal must summarize canonical selection & enriched fields');
+            assert.match(canonInfo.textContent, /प्रामाणिक सन्दर्भ चयन.*(?=.*archive-url)(?=.*date)/);
+
+            // Switch to Visual Diff & Preview tab
+            artEnv.document.querySelector('.drm-quickfix-tab-visual').click();
+            await artEnv.waitFor(() => Boolean(artEnv.document.querySelector('.drm-vdiff-container')));
+
+            // Verify legend, red/green direct merges [3]->[1] & [4]->[1], and purple shift-up ^[3] ([5]->[3])
+            assert.ok(artEnv.document.querySelector('.drm-vdiff-legend'));
+            assert.ok(artEnv.document.querySelector('.drm-vdiff-inline-del'));
+            assert.ok(artEnv.document.querySelector('.drm-vdiff-inline-add'));
+            assert.ok(artEnv.document.querySelector('.drm-vdiff-ref-removed'));
+            const shiftedBadge = artEnv.document.querySelector('.drm-vdiff-inline-shifted');
+            assert.ok(shiftedBadge, 'Shifted-up inline citation must be visible in Visual Diff');
+            assert.equal(shiftedBadge.textContent, '^[3]');
+            assert.equal(shiftedBadge.getAttribute('title'), 'नीचे से ऊपर खिसका: [5] → [3]');
+            const shiftedListItem = artEnv.document.querySelector('.drm-vdiff-ref-shifted-item');
+            assert.ok(shiftedListItem, 'Shifted-up ref list item must have purple class');
+            assert.equal(shiftedListItem.getAttribute('title'), 'नीचे से ऊपर खिसका: [5] → [3]');
+        } finally {
+            artEnv.destroy();
+        }
+    });
 });

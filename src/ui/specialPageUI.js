@@ -929,8 +929,34 @@ function initUnifiedDupRefUI(initialMode, env) {
         $j('#drm-sandbox-output').val(res.newWikitext);
         $j('#drm-sandbox-copy-btn').prop('disabled', !res.changed);
         if (res.changed) {
+            const extraNotes = [];
+            if (Array.isArray(res.details)) {
+                let upgradedCount = 0;
+                const enrichedList = [];
+                for (let di = 0; di < res.details.length; di++) {
+                    const dd = res.details[di];
+                    if (dd.canonicalUpgraded) upgradedCount++;
+                    if (Array.isArray(dd.enrichedFields)) {
+                        for (let ei = 0; ei < dd.enrichedFields.length; ei++) {
+                            if (enrichedList.indexOf(dd.enrichedFields[ei]) === -1) {
+                                enrichedList.push(dd.enrichedFields[ei]);
+                            }
+                        }
+                    }
+                }
+                if (upgradedCount > 0) {
+                    extraNotes.push('प्रामाणिक चयन: ' + upgradedCount);
+                }
+                if (enrichedList.length > 0) {
+                    extraNotes.push('समाहित मेटाडेटा: ' + enrichedList.join(', '));
+                }
+            }
+            const extraHtml = extraNotes.length > 0
+                ? ' | <span style="color:#5b21b6; font-size:12px;">' + esc(extraNotes.join(' • ')) + '</span>'
+                : '';
             $j('#drm-sandbox-stats').html(
                 '<span style="color:#14866d; font-weight:bold;">' + esc(buildFixShortNote(res)) + '</span>' +
+                extraHtml +
                 ' | <small>सारांश: <code>' + esc(buildFixEditSummary(res)) + '</code></small>'
             );
         } else {
@@ -960,7 +986,9 @@ function initUnifiedDupRefUI(initialMode, env) {
             const newPreviewWt = ensurePreviewRefList(runData.res.newWikitext);
             const pair = await client.parseVisualComparison('सैंडबॉक्स_परीक्षण', oldPreviewWt, newPreviewWt);
             const visHtml = buildVisualDiffAndPreviewHtml(doc, pair.oldHtml, pair.newHtml, {
-                templateRemoved: runData.res.templateRemoved
+                templateRemoved: runData.res.templateRemoved,
+                oldWikitext: runData.inputText,
+                newWikitext: runData.res.newWikitext
             });
             $content.html(visHtml);
             wireVisualSubtabs(doc.getElementById('drm-sandbox-visual-content'));
@@ -1079,6 +1107,12 @@ function initUnifiedDupRefUI(initialMode, env) {
                     : '<input type="checkbox" class="drm-cluster-chk" data-cluster-index="' + esc(cIdx) + '"' + (isChecked ? ' checked' : '') + ' style="margin-right:5px; cursor:pointer;" />';
                 const rpBadge = d.isRpCluster ? ' <span style="color:#3366cc; font-size:11px; font-weight:bold;">({{rp}})</span>' : '';
                 const ldrBadge = d.isLdrMatch ? ' <span style="color:#14866d; font-size:11px; font-weight:bold;">(LDR)</span>' : '';
+                const canonicalBadge = d.canonicalUpgraded
+                    ? ' <span class="drm-canonical-badge" style="color:#5b21b6; background:#f3e8ff; border:1px solid #c4b5fd; border-radius:2px; padding:0 4px; font-size:11px; font-weight:bold;" title="सबसे उचित और मानक सन्दर्भ को मुख्य चुना गया">(प्रामाणिक चयन)</span>'
+                    : '';
+                const enrichedBadge = (Array.isArray(d.enrichedFields) && d.enrichedFields.length > 0)
+                    ? ' <span class="drm-enriched-badge" style="color:#14866d; font-size:11px; font-weight:bold;" title="अन्य सन्दर्भ से सुरक्षित समाहित पैरामीटर">(+समाहित: ' + esc(d.enrichedFields.join(', ')) + ')</span>'
+                    : '';
                 const minSimVal = typeof d.minSimPct === 'number' ? d.minSimPct : null;
                 const effectiveMinSim = typeof res.minSimPct === 'number' ? res.minSimPct : state.currentMinSimPct;
                 const simWarnBadge = (effectiveMinSim === 0 && minSimVal !== null && minSimVal < 40)
@@ -1086,7 +1120,7 @@ function initUnifiedDupRefUI(initialMode, env) {
                     : '';
                 detailsHtml += '<li style="' + (isChecked ? '' : 'opacity:0.55; ') + 'margin-bottom:2px;"><label style="cursor:pointer;">' +
                     chkHtml + '<code>name="' + esc(d.refName) + '"</code> — ' + d.count + ' सन्दर्भ एकीकृत (' + esc(d.url) + ')' +
-                    rpBadge + ldrBadge + simWarnBadge + '</label></li>';
+                    rpBadge + ldrBadge + canonicalBadge + enrichedBadge + simWarnBadge + '</label></li>';
             }
             if (res.collapsedRepeatCount > 0) {
                 detailsHtml += '<li>' + res.collapsedRepeatCount + ' लगातार दोहराए गए नामित सन्दर्भ टैग हटाए गए</li>';
@@ -1209,7 +1243,9 @@ function initUnifiedDupRefUI(initialMode, env) {
             $scroll.html('<div style="padding:10px; color:#54595d;">यथादृश्य (Visual) अंतर एवं पूर्वावलोकन लोड हो रहा है...</div>');
             const pair = await client.parseVisualComparison(title, stored.origWikitext, stored.newWikitext, stored.revid);
             visDiffHtml = buildVisualDiffAndPreviewHtml(doc, pair.oldHtml, pair.newHtml, {
-                templateRemoved: stored.templateRemoved
+                templateRemoved: stored.templateRemoved,
+                oldWikitext: stored.origWikitext,
+                newWikitext: stored.newWikitext
             });
             stored.cachedVisualDiffHtml = visDiffHtml;
         }

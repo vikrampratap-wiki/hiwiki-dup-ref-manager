@@ -198,7 +198,9 @@ function _openInPlaceQuickFixModal(targetDoc, env, client, pageName, pageTitleCl
                     currentAnalysis.revid
                 );
                 cachedVisualHtml = buildVisualDiffAndPreviewHtml(targetDoc, pair.oldHtml, pair.newHtml, {
-                    templateRemoved: currentAnalysis.templateRemoved
+                    templateRemoved: currentAnalysis.templateRemoved,
+                    oldWikitext: loadedWikitext,
+                    newWikitext: currentAnalysis.newWikitext
                 });
             } catch (visErr) {
                 diffWrap.textContent = 'यथादृश्य पूर्वावलोकन लोड करने में त्रुटि: ' + formatMwApiError(visErr);
@@ -264,6 +266,33 @@ function _openInPlaceQuickFixModal(targetDoc, env, client, pageName, pageTitleCl
         topBar.appendChild(sumDiv);
         topBar.appendChild(modeTabs);
         body.appendChild(topBar);
+
+        if (Array.isArray(analysis.details) && analysis.details.length > 0) {
+            const canonUpgrades = analysis.details.filter(function (d) { return d.canonicalUpgraded; }).length;
+            const enrichedAll = [];
+            for (let di = 0; di < analysis.details.length; di++) {
+                const ef = analysis.details[di].enrichedFields || [];
+                for (let ei = 0; ei < ef.length; ei++) {
+                    if (enrichedAll.indexOf(ef[ei]) === -1) enrichedAll.push(ef[ei]);
+                }
+            }
+            if (canonUpgrades > 0 || enrichedAll.length > 0) {
+                const metaInfo = targetDoc.createElement('div');
+                metaInfo.className = 'drm-quickfix-canonical-info';
+                metaInfo.style.fontSize = '11.5px';
+                metaInfo.style.color = '#5b21b6';
+                metaInfo.style.background = '#f3e8ff';
+                metaInfo.style.border = '1px solid #d8b4fe';
+                metaInfo.style.borderRadius = '3px';
+                metaInfo.style.padding = '4px 8px';
+                metaInfo.style.marginBottom = '8px';
+                const msgParts = [];
+                if (canonUpgrades > 0) msgParts.push('प्रामाणिक सन्दर्भ चयन: ' + canonUpgrades + ' समूह');
+                if (enrichedAll.length > 0) msgParts.push('समाहित मेटाडेटा: ' + enrichedAll.join(', '));
+                metaInfo.textContent = msgParts.join(' • ');
+                body.appendChild(metaInfo);
+            }
+        }
 
         const diffWrap = targetDoc.createElement('div');
         diffWrap.className = 'drm-quickfix-diff';

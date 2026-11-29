@@ -132,8 +132,66 @@ function calculateSimilarityPct(a, b, minPctHint) {
     return Math.max(0, Math.round(((maxLen - dist) / maxLen) * 100));
 }
 
+function normalizeCitationTextForComparison(text) {
+    const cleaned = String(text || '')
+        .replace(/<!--[\s\S]*?-->/g, ' ')
+        .replace(/[\u0966-\u096F]/g, function (ch) {
+            return String(ch.charCodeAt(0) - 0x0966);
+        })
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (!cleaned) return '';
+    return cleaned.toLowerCase();
+}
+
+function _tokenizeCitationWords(text) {
+    const norm = normalizeCitationTextForComparison(text)
+        .replace(/[{}[\]|=<>"'.,;:!?()\\/–—\-]+/g, ' ');
+    if (!norm) return [];
+    const parts = norm.split(/\s+/);
+    const tokens = [];
+    for (let i = 0; i < parts.length; i++) {
+        const tok = parts[i];
+        if (tok && tok.length >= 2) {
+            tokens.push(tok);
+        }
+    }
+    return tokens;
+}
+
+function calculateTokenSimilarityPct(a, b) {
+    const normA = normalizeCitationTextForComparison(a);
+    const normB = normalizeCitationTextForComparison(b);
+    if (normA === normB) return 100;
+    if (!normA || !normB) return 0;
+
+    const tokA = _tokenizeCitationWords(normA);
+    const tokB = _tokenizeCitationWords(normB);
+    if (tokA.length === 0 || tokB.length === 0) {
+        return calculateSimilarityPct(normA, normB);
+    }
+
+    const freqA = Object.create(null);
+    for (let i = 0; i < tokA.length; i++) {
+        freqA[tokA[i]] = (freqA[tokA[i]] || 0) + 1;
+    }
+
+    let matches = 0;
+    for (let j = 0; j < tokB.length; j++) {
+        const t = tokB[j];
+        if (freqA[t] > 0) {
+            freqA[t]--;
+            matches++;
+        }
+    }
+
+    return Math.round((2 * matches / (tokA.length + tokB.length)) * 100);
+}
+
 // @bundle-ignore-start
 module.exports = {
-    calculateSimilarityPct
+    calculateSimilarityPct,
+    normalizeCitationTextForComparison,
+    calculateTokenSimilarityPct
 };
 // @bundle-ignore-end

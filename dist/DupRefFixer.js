@@ -1131,6 +1131,62 @@ function calculateSimilarityPct(a, b, minPctHint) {
     return Math.max(0, Math.round(((maxLen - dist) / maxLen) * 100));
 }
 
+function normalizeCitationTextForComparison(text) {
+    const cleaned = String(text || '')
+        .replace(/<!--[\s\S]*?-->/g, ' ')
+        .replace(/[\u0966-\u096F]/g, function (ch) {
+            return String(ch.charCodeAt(0) - 0x0966);
+        })
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (!cleaned) return '';
+    return cleaned.toLowerCase();
+}
+
+function _tokenizeCitationWords(text) {
+    const norm = normalizeCitationTextForComparison(text)
+        .replace(/[{}[\]|=<>"'.,;:!?()\\/–—\-]+/g, ' ');
+    if (!norm) return [];
+    const parts = norm.split(/\s+/);
+    const tokens = [];
+    for (let i = 0; i < parts.length; i++) {
+        const tok = parts[i];
+        if (tok && tok.length >= 2) {
+            tokens.push(tok);
+        }
+    }
+    return tokens;
+}
+
+function calculateTokenSimilarityPct(a, b) {
+    const normA = normalizeCitationTextForComparison(a);
+    const normB = normalizeCitationTextForComparison(b);
+    if (normA === normB) return 100;
+    if (!normA || !normB) return 0;
+
+    const tokA = _tokenizeCitationWords(normA);
+    const tokB = _tokenizeCitationWords(normB);
+    if (tokA.length === 0 || tokB.length === 0) {
+        return calculateSimilarityPct(normA, normB);
+    }
+
+    const freqA = Object.create(null);
+    for (let i = 0; i < tokA.length; i++) {
+        freqA[tokA[i]] = (freqA[tokA[i]] || 0) + 1;
+    }
+
+    let matches = 0;
+    for (let j = 0; j < tokB.length; j++) {
+        const t = tokB[j];
+        if (freqA[t] > 0) {
+            freqA[t]--;
+            matches++;
+        }
+    }
+
+    return Math.round((2 * matches / (tokA.length + tokB.length)) * 100);
+}
+
 // === Module: src/core/differentiation.js ===
 const _DIFF_PAGE_PARAMS = [
     'page', 'pages', 'at', 'loc', 'p', 'pp',
@@ -1156,7 +1212,10 @@ const _NON_LOCATOR_TEMPLATE_PARAMS = new Set([
     'website', 'work', 'publisher', 'newspaper', 'journal', 'magazine',
     'date', 'access-date', 'accessdate', 'archive-date', 'archivedate',
     'publication-date', 'year', 'author-link', 'editor-link', 'via',
-    'isbn', 'issn', 'doi', 'pmid', 'pmc', 'jstor', 'bibcode', 'arxiv', 'oclc'
+    'isbn', 'issn', 'doi', 'pmid', 'pmc', 'jstor', 'bibcode', 'arxiv', 'oclc',
+    'शीर्षक', 'यूआरएल', 'तिथि', 'दिनांक', 'वर्ष', 'लेखक', 'प्रकाशक',
+    'वेबसाइट', 'पत्रिका', 'समाचारपत्र', 'संग्रह-यूआरएल', 'संग्रह-तिथि',
+    'पहुँच-तिथि', 'भाषा', 'आईएसबीएन', 'डीओआई', 'आईएसएसएन'
 ]);
 
 const _DEVANAGARI_DIGITS_RE = /[\u0966-\u096F]/g;
@@ -2783,6 +2842,845 @@ function buildTagEditSummary(duplicateInfo) {
     return 'द्विरुक्त सन्दर्भ चिह्नित: ' + tplText + ' जोड़ा' + TOOL_SUMMARY_TAG;
 }
 
+const _TPL_STANDARD_CITE_NAMES = new Set([
+    'cite web',
+    'cite news',
+    'cite book',
+    'cite journal',
+    'cite magazine',
+    'cite encyclopedia',
+    'cite press release',
+    'cite report',
+    'cite conference',
+    'cite thesis',
+    'cite av media',
+    'cite podcast',
+    'cite interview',
+    'cite episode',
+    'citation',
+    'समाचार सन्दर्भ',
+    'वेब सन्दर्भ',
+    'पुस्तक सन्दर्भ',
+    'पत्रिका सन्दर्भ',
+    'सन्दर्भ',
+    'उद्धरण',
+    'समाचार संदर्भ',
+    'वेब संदर्भ',
+    'पुस्तक संदर्भ',
+    'पत्रिका संदर्भ'
+]);
+
+const _TPL_AUTO_NAME_RE = /^(?::\d+|\d+|(?:ref|auto|cite|source|सन्दर्भ|संदर्भ)[_-]?\d+)$/i;
+
+const _TPL_DEPRECATED_KEYS = new Set([
+    'deadurl', 'dead-url', 'dead_url',
+    'accessdate', 'access_date',
+    'archiveurl', 'archive_url',
+    'archivedate', 'archive_date',
+    'airdate', 'air_date'
+]);
+
+const _TPL_PARAM_ALIASES = {
+    accessdate: 'access-date',
+    access_date: 'access-date',
+    'पहुँच-तिथि': 'access-date',
+    'पहुंच-तिथि': 'access-date',
+    'अभिगमन तिथि': 'access-date',
+    archiveurl: 'archive-url',
+    archive_url: 'archive-url',
+    'संग्रह-यूआरएल': 'archive-url',
+    archivedate: 'archive-date',
+    archive_date: 'archive-date',
+    'संग्रह-तिथि': 'archive-date',
+    airdate: 'air-date',
+    air_date: 'air-date',
+    deadurl: 'url-status',
+    'dead-url': 'url-status',
+    dead_url: 'url-status',
+    'शीर्षक': 'title',
+    'यूआरएल': 'url',
+    'तिथि': 'date',
+    'दिनांक': 'date',
+    'वर्ष': 'year',
+    'लेखक': 'author',
+    'प्रकाशक': 'publisher',
+    'वेबसाइट': 'website',
+    'पत्रिका': 'journal',
+    'समाचारपत्र': 'newspaper',
+    'पृष्ठ': 'pages',
+    'पृ': 'pages',
+    'भाषा': 'language',
+    'आईएसबीएन': 'isbn',
+    'डीओआई': 'doi',
+    'आईएसएसएन': 'issn',
+    'उद्धरण': 'quote',
+    'पुस्तक': 'book'
+};
+
+const _TPL_VENUE_KEYS = ['website', 'work', 'newspaper', 'journal', 'magazine'];
+const _TPL_AUTHOR_KEYS = ['author', 'last', 'first', 'author1', 'last1', 'first1', 'authors', 'editor', 'editor1'];
+const _TPL_ENRICH_KEYS = [
+    'title',
+    'url',
+    'date',
+    'year',
+    'website',
+    'work',
+    'newspaper',
+    'journal',
+    'magazine',
+    'publisher',
+    'language',
+    'volume',
+    'issue',
+    'pages',
+    'page',
+    'edition',
+    'chapter',
+    'doi',
+    'isbn',
+    'issn',
+    'archive-url',
+    'archive-date',
+    'url-status',
+    'access-date',
+    'pmid',
+    'pmc',
+    'jstor',
+    'bibcode',
+    'arxiv',
+    'oclc',
+    'quote',
+    'trans-title'
+];
+
+function isStandardCitationTemplateName(rawName) {
+    const norm = normalizeTemplateName(rawName);
+    if (!norm) return false;
+    return _TPL_STANDARD_CITE_NAMES.has(norm) || /^cite\s+[a-z0-9]/i.test(norm);
+}
+
+function isMeaningfulUserRefName(name) {
+    if (typeof name !== 'string') return false;
+    const trimmed = name.trim();
+    return trimmed.length > 0 && !_TPL_AUTO_NAME_RE.test(trimmed);
+}
+
+function canonicalizeCitationParamKey(rawKey) {
+    const cleanLower = String(rawKey || '').trim().toLowerCase();
+    if (!cleanLower) return '';
+    if (Object.prototype.hasOwnProperty.call(_TPL_PARAM_ALIASES, cleanLower)) {
+        return _TPL_PARAM_ALIASES[cleanLower];
+    }
+    const dashed = cleanLower.replace(/[\s_]+/g, '-');
+    if (Object.prototype.hasOwnProperty.call(_TPL_PARAM_ALIASES, dashed)) {
+        return _TPL_PARAM_ALIASES[dashed];
+    }
+    return dashed;
+}
+
+function _tplHasBalancedMarkup(str) {
+    const s = String(str || '');
+    const ignored = getIgnoredRanges(s);
+    let tplDepth = 0;
+    let linkDepth = 0;
+    let i = 0;
+    while (i < s.length) {
+        const ign = getRangeContaining(i, ignored);
+        if (ign) {
+            i = ign.end;
+            continue;
+        }
+        if (s.startsWith(OPEN_TPL, i)) {
+            tplDepth++;
+            i += 2;
+            continue;
+        }
+        if (s.startsWith(CLOSE_TPL, i)) {
+            if (tplDepth === 0) return false;
+            tplDepth--;
+            i += 2;
+            continue;
+        }
+        if (s.startsWith(OPEN_LINK, i)) {
+            linkDepth++;
+            i += 2;
+            continue;
+        }
+        if (s.startsWith(CLOSE_LINK, i)) {
+            if (linkDepth === 0) return false;
+            linkDepth--;
+            i += 2;
+            continue;
+        }
+        i++;
+    }
+    return tplDepth === 0 && linkDepth === 0;
+}
+
+function _tplIsValidHttpUrl(val) {
+    return /^https?:\/\/[^\s<>"'\[\]{}]+$/i.test(String(val || '').trim());
+}
+
+function _tplIsValidDoi(val) {
+    const cleaned = String(val || '').trim().replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '').replace(/^doi:/i, '').trim();
+    return /^10\.\d{4,9}\/[^\s<>"'\[\]{}]+$/i.test(cleaned);
+}
+
+function _tplIsValidIsbn(val) {
+    const clean = String(val || '').replace(/[\u0966-\u096F]/g, function (c) {
+        return String(c.charCodeAt(0) - 0x0966);
+    }).replace(/[^0-9Xx]/g, '').toUpperCase();
+    if (clean.length === 10) {
+        return isbn10To13(clean) !== '';
+    }
+    if (clean.length === 13 && /^(978|979)\d{10}$/.test(clean)) {
+        let sum = 0;
+        for (let i = 0; i < 12; i++) {
+            sum += parseInt(clean.charAt(i), 10) * (i % 2 === 0 ? 1 : 3);
+        }
+        const check = (10 - (sum % 10)) % 10;
+        return check === parseInt(clean.charAt(12), 10);
+    }
+    return false;
+}
+
+function _tplIsValidIssn(val) {
+    const clean = String(val || '').replace(/[\u0966-\u096F]/g, function (c) {
+        return String(c.charCodeAt(0) - 0x0966);
+    }).replace(/[^0-9Xx]/g, '').toUpperCase();
+    if (clean.length !== 8 || !/^\d{7}[0-9X]$/.test(clean)) return false;
+    let sum = 0;
+    for (let i = 0; i < 8; i++) {
+        const d = clean.charAt(i) === 'X' ? 10 : parseInt(clean.charAt(i), 10);
+        sum += d * (8 - i);
+    }
+    return sum % 11 === 0;
+}
+
+function _tplIsGenericPlaceholderTitle(titleVal, urlVal) {
+    const t = String(titleVal || '').trim().toLowerCase();
+    if (!t) return true;
+    if (/^(?:untitled|home|homepage|index|welcome|404|403|error|not found|access denied|redirecting|loading|वेब सन्दर्भ|सन्दर्भ)$/.test(t)) {
+        return true;
+    }
+    if (/^https?:\/\/\S+$/i.test(t)) return true;
+    if (urlVal) {
+        const uHostMatch = String(urlVal).toLowerCase().match(/^https?:\/\/(?:www\.)?([^/?#]+)/);
+        if (uHostMatch) {
+            const host = uHostMatch[1];
+            if (t === host || t === 'www.' + host || t === host + ' वेब सन्दर्भ') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function _tplIsTrailingDecorOnly(str) {
+    const rem = String(str || '')
+        .replace(/<!--[\s\S]*?-->/g, ' ')
+        .replace(/\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:dead[_ ]?link|मृत[_ ]?कड़ी|full[_ ]?citation[_ ]?needed|clarify|fv)(?:\|[^}]*)?\}\}/gi, ' ')
+        .replace(/[.\s।,;:\u0964]+/g, '')
+        .trim();
+    return rem === '';
+}
+
+function parseCitationTemplateStructure(content) {
+    const raw = String(content || '');
+    const ignored = getIgnoredRanges(raw);
+    const out = {
+        found: false,
+        balanced: true,
+        isSingleTopLevel: false,
+        isStandardCite: false,
+        isOtherTemplate: false,
+        templateName: '',
+        templateStart: -1,
+        templateEnd: -1,
+        trailingText: '',
+        rawParams: [],
+        params: Object.create(null),
+        populatedKeys: new Set(),
+        emptySlots: Object.create(null),
+        syntaxIssues: {
+            unbalancedBraces: false,
+            unbalancedLinks: false,
+            strayPipes: 0,
+            emptyAssignParams: 0,
+            deprecatedCount: 0
+        }
+    };
+
+    let tplDepth = 0;
+    let linkDepth = 0;
+    let topTplStart = -1;
+    let topTplEnd = -1;
+    let topTplCount = 0;
+    let hasPrefixText = false;
+    let segments = [];
+    let curSegStart = -1;
+
+    let i = 0;
+    while (i < raw.length) {
+        const ign = getRangeContaining(i, ignored);
+        if (ign) {
+            if (tplDepth === 0 && !/\s/.test(raw.slice(i, ign.end))) {
+                // HTML comments at top level are harmless; <nowiki> counts as content
+                if (!raw.startsWith('<!--', i)) {
+                    hasPrefixText = true;
+                }
+            }
+            i = ign.end;
+            continue;
+        }
+        if (raw.startsWith(OPEN_TPL, i)) {
+            if (tplDepth === 0) {
+                topTplCount++;
+                if (topTplCount === 1) {
+                    topTplStart = i;
+                    curSegStart = i + 2;
+                    segments = [];
+                }
+            }
+            tplDepth++;
+            i += 2;
+            continue;
+        }
+        if (raw.startsWith(CLOSE_TPL, i)) {
+            if (tplDepth === 0) {
+                out.syntaxIssues.unbalancedBraces = true;
+            } else {
+                tplDepth--;
+                if (tplDepth === 0 && topTplCount === 1) {
+                    segments.push({ start: curSegStart, end: i });
+                    topTplEnd = i + 2;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if (raw.startsWith(OPEN_LINK, i)) {
+            linkDepth++;
+            if (tplDepth === 0 && topTplCount === 0) {
+                hasPrefixText = true;
+            }
+            i += 2;
+            continue;
+        }
+        if (raw.startsWith(CLOSE_LINK, i)) {
+            if (linkDepth === 0) {
+                out.syntaxIssues.unbalancedLinks = true;
+            } else {
+                linkDepth--;
+            }
+            i += 2;
+            continue;
+        }
+        if (raw.charAt(i) === '|' && tplDepth === 1 && linkDepth === 0 && topTplCount === 1) {
+            segments.push({ start: curSegStart, end: i });
+            curSegStart = i + 1;
+        } else if (tplDepth === 0 && topTplCount === 0 && !/\s/.test(raw.charAt(i))) {
+            hasPrefixText = true;
+        }
+        i++;
+    }
+
+    if (tplDepth !== 0) out.syntaxIssues.unbalancedBraces = true;
+    if (linkDepth !== 0) out.syntaxIssues.unbalancedLinks = true;
+    out.balanced = !out.syntaxIssues.unbalancedBraces && !out.syntaxIssues.unbalancedLinks;
+
+    if (topTplStart !== -1 && topTplEnd !== -1 && !hasPrefixText) {
+        out.found = true;
+        out.templateStart = topTplStart;
+        out.templateEnd = topTplEnd;
+        out.trailingText = raw.slice(topTplEnd);
+        out.isSingleTopLevel = _tplIsTrailingDecorOnly(out.trailingText);
+
+        if (segments.length > 0) {
+            out.templateName = raw.slice(segments[0].start, segments[0].end).replace(/<!--[\s\S]*?-->/g, '').trim();
+        }
+        out.isStandardCite = isStandardCitationTemplateName(out.templateName);
+        out.isOtherTemplate = Boolean(out.templateName) && !out.isStandardCite;
+
+        for (let s = 1; s < segments.length; s++) {
+            const segStart = segments[s].start;
+            const segEnd = segments[s].end;
+            const segText = raw.slice(segStart, segEnd);
+            // Find first top-level '=' outside nested braces/links/comments
+            const segIgn = getIgnoredRanges(segText);
+            let eqPos = -1;
+            let sTplD = 0;
+            let sLinkD = 0;
+            let k = 0;
+            while (k < segText.length) {
+                const ki = getRangeContaining(k, segIgn);
+                if (ki) {
+                    k = ki.end;
+                    continue;
+                }
+                if (segText.startsWith(OPEN_TPL, k)) { sTplD++; k += 2; continue; }
+                if (segText.startsWith(CLOSE_TPL, k)) { if (sTplD > 0) sTplD--; k += 2; continue; }
+                if (segText.startsWith(OPEN_LINK, k)) { sLinkD++; k += 2; continue; }
+                if (segText.startsWith(CLOSE_LINK, k)) { if (sLinkD > 0) sLinkD--; k += 2; continue; }
+                if (segText.charAt(k) === '=' && sTplD === 0 && sLinkD === 0) {
+                    eqPos = k;
+                    break;
+                }
+                k++;
+            }
+
+            if (eqPos === -1) {
+                const strippedSeg = segText.replace(/<!--[\s\S]*?-->/g, '').trim();
+                if (!strippedSeg) {
+                    // Empty pipe (|| or trailing |}}) — count stray pipes when not a lone trailing whitespace pipe before }}
+                    if (s < segments.length - 1 || segText === '') {
+                        out.syntaxIssues.strayPipes++;
+                    }
+                }
+                continue;
+            }
+
+            const rawKey = segText.slice(0, eqPos).replace(/<!--[\s\S]*?-->/g, '').trim();
+            if (!rawKey) {
+                out.syntaxIssues.strayPipes++;
+                continue;
+            }
+            const rawKeyLower = rawKey.toLowerCase();
+            if (_TPL_DEPRECATED_KEYS.has(rawKeyLower) || _TPL_DEPRECATED_KEYS.has(rawKeyLower.replace(/\s+/g, '-'))) {
+                out.syntaxIssues.deprecatedCount++;
+            }
+            const canonKey = canonicalizeCitationParamKey(rawKey);
+            const rawVal = segText.slice(eqPos + 1);
+            const valTrim = rawVal.trim();
+
+            out.rawParams.push({
+                rawKey: rawKey,
+                canonicalKey: canonKey,
+                value: valTrim,
+                valStart: segStart + eqPos + 1,
+                valEnd: segEnd,
+                isEmpty: valTrim === ''
+            });
+
+            if (valTrim) {
+                if (!Object.prototype.hasOwnProperty.call(out.params, canonKey)) {
+                    out.params[canonKey] = valTrim;
+                }
+                out.populatedKeys.add(canonKey);
+            } else {
+                out.syntaxIssues.emptyAssignParams++;
+                if (!Object.prototype.hasOwnProperty.call(out.emptySlots, canonKey)) {
+                    out.emptySlots[canonKey] = {
+                        valStart: segStart + eqPos + 1,
+                        valEnd: segEnd
+                    };
+                }
+            }
+        }
+    }
+
+    return out;
+}
+
+function inspectRefOpeningTagHealth(fullRaw) {
+    const raw = String(fullRaw || '');
+    const res = {
+        hasUnquotedAttr: false,
+        hasStraySlashOrGarbage: false
+    };
+    if (!raw.startsWith('<')) return res;
+
+    let i = 0;
+    let inQuote = '';
+    let openEnd = -1;
+    while (i < raw.length) {
+        const ch = raw.charAt(i);
+        if (inQuote) {
+            if (ch === inQuote) inQuote = '';
+            i++;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            inQuote = ch;
+            i++;
+            continue;
+        }
+        if (ch === '>') {
+            openEnd = i;
+            break;
+        }
+        i++;
+    }
+    if (inQuote) {
+        res.hasStraySlashOrGarbage = true;
+        return res;
+    }
+    if (openEnd === -1) return res;
+
+    let attrBody = raw.slice(0, openEnd).replace(/^<ref\b/i, '').trim();
+    if (attrBody.endsWith('/')) {
+        attrBody = attrBody.slice(0, -1).trim();
+    }
+    if (!attrBody) return res;
+
+    // Check outside quotes for unquoted attributes or stray slashes inside opening tag
+    let p = 0;
+    let q = '';
+    let prevTokenEnd = 0;
+    while (p < attrBody.length) {
+        const c = attrBody.charAt(p);
+        if (q) {
+            if (c === q) q = '';
+            p++;
+            continue;
+        }
+        if (c === '"' || c === "'") {
+            q = c;
+            p++;
+            continue;
+        }
+        if (c === '/') {
+            res.hasStraySlashOrGarbage = true;
+        }
+        if (c === '=') {
+            let afterEq = p + 1;
+            while (afterEq < attrBody.length && /\s/.test(attrBody.charAt(afterEq))) afterEq++;
+            if (afterEq < attrBody.length && attrBody.charAt(afterEq) !== '"' && attrBody.charAt(afterEq) !== "'") {
+                res.hasUnquotedAttr = true;
+            }
+            prevTokenEnd = afterEq;
+        } else if (!/[\sA-Za-z0-9_.:=-]/.test(c)) {
+            res.hasStraySlashOrGarbage = true;
+        } else if (/\s/.test(c) && p === prevTokenEnd) {
+            prevTokenEnd = p;
+        }
+        p++;
+    }
+    return res;
+}
+
+function scoreCitationReferenceQuality(refObj, options) {
+    const opts = options || {};
+    const conflictedNamesSet = opts.conflictedNamesSet instanceof Set ? opts.conflictedNamesSet : null;
+    const raw = String((refObj && refObj.content) || '');
+    const uncommented = raw.replace(/<!--[\s\S]*?-->/g, ' ').trim();
+    const tpl = parseCitationTemplateStructure(raw);
+    const hasWebarchive = /\{\{\s*webarchive\b/i.test(uncommented);
+    const tagHealth = inspectRefOpeningTagHealth(refObj && refObj.fullRaw);
+
+    let score = 0;
+
+    // 1. Format hierarchy: standard citation template > other template > titled link > prose > bare URL
+    if (tpl.found && tpl.isStandardCite) {
+        score += 20000;
+    } else if (tpl.found && tpl.isOtherTemplate) {
+        score += 8000;
+    } else if (/\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:cite[\s_a-z0-9]*|citation|उद्धरण|सन्दर्भ|संदर्भ|वेब\s+सन्दर्भ|पुस्तक\s+सन्दर्भ|समाचार\s+सन्दर्भ|पत्रिका\s+सन्दर्भ)/i.test(uncommented)) {
+        // Broken standard template that didn't close cleanly
+        score += 12000;
+    } else if (/^\[https?:\/\/\S+\s+[^\]]+\]$/.test(uncommented)) {
+        score += 2000;
+    } else if (/^https?:\/\/\S+$/i.test(uncommented) || /^\[https?:\/\/\S+\]$/i.test(uncommented)) {
+        score += 100;
+    } else {
+        score += 1000;
+    }
+
+    // 2. Heavy syntax cleanliness penalties
+    if (!tpl.balanced || tpl.syntaxIssues.unbalancedBraces || tpl.syntaxIssues.unbalancedLinks) {
+        score -= 15000;
+    }
+    if (tpl.syntaxIssues.strayPipes > 0) {
+        score -= 1500 * tpl.syntaxIssues.strayPipes;
+    }
+    if (tpl.syntaxIssues.emptyAssignParams > 0) {
+        score -= 20 * tpl.syntaxIssues.emptyAssignParams;
+    }
+    if (tpl.syntaxIssues.deprecatedCount > 0) {
+        score -= 25 * tpl.syntaxIssues.deprecatedCount;
+    }
+    if (tagHealth.hasStraySlashOrGarbage) {
+        score -= 1500;
+    } else if (tagHealth.hasUnquotedAttr) {
+        score -= 150;
+    }
+
+    // 3. Valid structured metadata richness inside template
+    const params = tpl.params;
+    const urlVal = params.url || '';
+    if (urlVal) {
+        score += _tplIsValidHttpUrl(urlVal) ? 300 : -800;
+    }
+
+    const titleVal = params.title || '';
+    if (titleVal && _tplHasBalancedMarkup(titleVal)) {
+        score += _tplIsGenericPlaceholderTitle(titleVal, urlVal) ? 20 : 350;
+    }
+
+    let hasAuthor = false;
+    for (let a = 0; a < _TPL_AUTHOR_KEYS.length; a++) {
+        if (params[_TPL_AUTHOR_KEYS[a]]) {
+            hasAuthor = true;
+            break;
+        }
+    }
+    if (hasAuthor) {
+        score += 250;
+        if (params.last && params.first) {
+            score += 60;
+        }
+    }
+
+    if (params.date || params.year) {
+        score += 250;
+        if (params.date && !/^\d{4}$/.test(params.date.trim())) {
+            score += 40;
+        }
+    }
+
+    let hasVenue = Boolean(params.publisher);
+    for (let v = 0; v < _TPL_VENUE_KEYS.length; v++) {
+        if (params[_TPL_VENUE_KEYS[v]]) {
+            hasVenue = true;
+            break;
+        }
+    }
+    if (hasVenue) {
+        score += 220;
+    }
+
+    const archUrl = params['archive-url'] || '';
+    if (archUrl) {
+        score += _tplIsValidHttpUrl(archUrl) ? 320 : -800;
+    } else if (hasWebarchive) {
+        score += 320;
+    }
+    if (params['archive-date']) score += 150;
+    if (params['url-status']) score += 100;
+    if (params['access-date']) score += 150;
+
+    if (params.doi) {
+        score += _tplIsValidDoi(params.doi) ? 260 : -800;
+    }
+    if (params.isbn) {
+        score += _tplIsValidIsbn(params.isbn) ? 260 : -800;
+    }
+    if (params.issn) {
+        score += _tplIsValidIssn(params.issn) ? 260 : -800;
+    }
+
+    const otherIdKeys = ['pmid', 'pmc', 'jstor', 'bibcode', 'arxiv', 'oclc'];
+    for (let oi = 0; oi < otherIdKeys.length; oi++) {
+        if (params[otherIdKeys[oi]]) score += 240;
+    }
+
+    const suppKeys = ['language', 'pages', 'page', 'volume', 'issue', 'edition', 'chapter', 'quote', 'trans-title'];
+    for (let sk = 0; sk < suppKeys.length; sk++) {
+        if (params[suppKeys[sk]]) score += 90;
+    }
+
+    // 4. Meaningful non-conflicted user-authored ref name bonus
+    const refName = (refObj && refObj.name) || '';
+    const refGroup = (refObj && refObj.group) || '';
+    const nameKey = refGroup + '::' + refName;
+    if (refName && isMeaningfulUserRefName(refName) && (!conflictedNamesSet || !conflictedNamesSet.has(nameKey))) {
+        score += 180;
+    }
+
+    // 5. Gentle length tie-breaker capped low so junk/noise never overrides clean citations
+    score += Math.floor(Math.min(uncommented.length, 300) / 10);
+    return score;
+}
+
+function _tplValidateEnrichValue(canonKey, rawVal) {
+    const val = String(rawVal || '').trim();
+    if (!val) return '';
+    if (!_tplHasBalancedMarkup(val)) return '';
+    if (/<\s*\/?\s*ref\b/i.test(val)) return '';
+    if (/^(?:javascript|vbscript|data):/i.test(val)) return '';
+    if (canonKey === 'url' || canonKey === 'archive-url') {
+        return _tplIsValidHttpUrl(val) ? val : '';
+    }
+    if (canonKey === 'isbn') {
+        return _tplIsValidIsbn(val) ? val : '';
+    }
+    if (canonKey === 'issn') {
+        return _tplIsValidIssn(val) ? val : '';
+    }
+    if (canonKey === 'doi') {
+        return _tplIsValidDoi(val) ? val : '';
+    }
+    if (canonKey === 'url-status') {
+        const low = val.toLowerCase();
+        if (low === 'yes' || low === 'y' || low === 'true' || low === '1' || low === 'dead') return 'dead';
+        if (low === 'no' || low === 'n' || low === 'false' || low === '0' || low === 'live') return 'live';
+        if (low === 'unfit' || low === 'usurped' || low === 'bot: unknown' || low === 'deviated') return low;
+        return '';
+    }
+    if (canonKey === 'title' && _tplIsGenericPlaceholderTitle(val, '')) {
+        return '';
+    }
+    return val;
+}
+
+function _tplExtractWebarchiveParams(donorContent) {
+    const s = String(donorContent || '');
+    const waMatch = /\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?webarchive\b([^}]*)\}\}/i.exec(s);
+    if (!waMatch) return null;
+    const body = waMatch[1] || '';
+    const out = {};
+    const uMatch = /\|\s*url\s*=\s*([^|}\s]+)/i.exec(body);
+    if (uMatch && _tplIsValidHttpUrl(uMatch[1])) {
+        out['archive-url'] = uMatch[1].trim();
+    }
+    const dMatch = /\|\s*date\s*=\s*([^|}]+)/i.exec(body);
+    if (dMatch && dMatch[1].trim()) {
+        out['archive-date'] = dMatch[1].trim();
+    }
+    return out['archive-url'] ? out : null;
+}
+
+function enrichCanonicalCitationTemplate(masterContent, cluster, options) {
+    const rawMaster = String(masterContent || '');
+    if (!Array.isArray(cluster) || cluster.length < 2) {
+        return { content: rawMaster, enrichedFields: [] };
+    }
+
+    const masterTpl = parseCitationTemplateStructure(rawMaster);
+    if (!masterTpl.found || !masterTpl.balanced || !masterTpl.isSingleTopLevel || (!masterTpl.isStandardCite && !masterTpl.isOtherTemplate)) {
+        return { content: rawMaster, enrichedFields: [] };
+    }
+
+    const opts = options || {};
+    const sortedDonors = cluster.slice().sort(function (a, b) {
+        return scoreCitationReferenceQuality(b, opts) - scoreCitationReferenceQuality(a, opts);
+    });
+
+    const populated = new Set(masterTpl.populatedKeys);
+    let hasAuthor = _TPL_AUTHOR_KEYS.some(function (k) { return populated.has(k); });
+    let hasVenue = _TPL_VENUE_KEYS.some(function (k) { return populated.has(k); });
+
+    const additions = [];
+    const enrichedFields = [];
+
+    function recordAddition(key, validVal) {
+        additions.push({ key: key, val: validVal });
+        populated.add(key);
+        enrichedFields.push(key);
+    }
+
+    for (let d = 0; d < sortedDonors.length; d++) {
+        const donor = sortedDonors[d];
+        const donorRaw = (donor && donor.content) || '';
+        if (!donorRaw || donorRaw === rawMaster) continue;
+
+        const donorTpl = parseCitationTemplateStructure(donorRaw);
+        const donorParams = Object.create(null);
+
+        if (donorTpl.found && donorTpl.balanced) {
+            const pKeys = Object.keys(donorTpl.params);
+            for (let pk = 0; pk < pKeys.length; pk++) {
+                donorParams[pKeys[pk]] = donorTpl.params[pKeys[pk]];
+            }
+        }
+        // Also harvest {{Webarchive|url=...|date=...}} when donor has an archive wrapper
+        const waMeta = _tplExtractWebarchiveParams(donorRaw);
+        if (waMeta) {
+            if (!donorParams['archive-url'] && waMeta['archive-url']) {
+                donorParams['archive-url'] = waMeta['archive-url'];
+            }
+            if (!donorParams['archive-date'] && waMeta['archive-date']) {
+                donorParams['archive-date'] = waMeta['archive-date'];
+            }
+        }
+
+        // Atomic author import only when canonical has no author at all
+        if (!hasAuthor) {
+            const dLast = _tplValidateEnrichValue('last', donorParams.last);
+            const dFirst = _tplValidateEnrichValue('first', donorParams.first);
+            const dAuthor = _tplValidateEnrichValue('author', donorParams.author);
+            if (dLast && dFirst) {
+                recordAddition('last', dLast);
+                recordAddition('first', dFirst);
+                hasAuthor = true;
+            } else if (dAuthor) {
+                recordAddition('author', dAuthor);
+                hasAuthor = true;
+            } else if (dLast) {
+                recordAddition('last', dLast);
+                hasAuthor = true;
+            }
+        }
+
+        for (let ek = 0; ek < _TPL_ENRICH_KEYS.length; ek++) {
+            const key = _TPL_ENRICH_KEYS[ek];
+            if (_TPL_VENUE_KEYS.indexOf(key) !== -1 && hasVenue) continue;
+            if (populated.has(key)) continue;
+            if (key === 'pages' && populated.has('page')) continue;
+            if (key === 'page' && populated.has('pages')) continue;
+            if (key === 'year' && populated.has('date')) continue;
+            if (key === 'date' && populated.has('year')) continue;
+
+            const validVal = _tplValidateEnrichValue(key, donorParams[key]);
+            if (!validVal) continue;
+            recordAddition(key, validVal);
+            if (_TPL_VENUE_KEYS.indexOf(key) !== -1) {
+                hasVenue = true;
+            }
+        }
+    }
+
+    if (additions.length === 0) {
+        return { content: rawMaster, enrichedFields: [] };
+    }
+
+    const slotEdits = [];
+    const appendPairs = [];
+
+    for (let i = 0; i < additions.length; i++) {
+        const add = additions[i];
+        const emptySlot = masterTpl.emptySlots[add.key];
+        if (emptySlot) {
+            slotEdits.push({
+                start: emptySlot.valStart,
+                end: emptySlot.valEnd,
+                text: add.val
+            });
+        } else {
+            appendPairs.push('|' + add.key + '=' + add.val);
+        }
+    }
+
+    let updated = rawMaster;
+    if (slotEdits.length > 0) {
+        slotEdits.sort(function (a, b) { return b.start - a.start; });
+        for (let se = 0; se < slotEdits.length; se++) {
+            const edit = slotEdits[se];
+            updated = updated.slice(0, edit.start) + edit.text + updated.slice(edit.end);
+        }
+    }
+
+    if (appendPairs.length > 0) {
+        const updatedTpl = parseCitationTemplateStructure(updated);
+        const closeEnd = updatedTpl.templateEnd !== -1 ? updatedTpl.templateEnd : updated.lastIndexOf(CLOSE_TPL) + 2;
+        const closeStart = closeEnd - 2;
+        if (closeStart >= 0 && updated.startsWith(CLOSE_TPL, closeStart)) {
+            let beforeClose = updated.slice(0, closeStart).replace(/\s+$/, '');
+            if (beforeClose.endsWith('|')) {
+                beforeClose = beforeClose.slice(0, -1).replace(/\s+$/, '');
+            }
+            const afterClose = updated.slice(closeEnd);
+            updated = beforeClose + appendPairs.join('') + CLOSE_TPL + afterClose;
+        }
+    }
+
+    return {
+        content: updated,
+        enrichedFields: enrichedFields
+    };
+}
+
 // === Module: src/core/wikitextFixer.js ===
 function isValidRefName(name) {
     if (typeof name !== 'string') return false;
@@ -2939,51 +3837,9 @@ function _buildConflictedNameSet(fullCandidateTokens) {
     return conflicted;
 }
 
-function _scoreRefQuality(refObj) {
-    const raw = String(refObj && refObj.content || '');
-    const uncommented = raw.replace(/<!--[\s\S]*?-->/g, ' ').trim();
-    let score = Math.min(uncommented.length, 5000);
-
-    if (/\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:cite[\s_a-z]*|citation|उद्धरण|सन्दर्भ|वेब\s+सन्दर्भ|पुस्तक\s+सन्दर्भ|समाचार\s+सन्दर्भ)(?=[|\s}])/i.test(uncommented)) {
-        score += 10000;
-    }
-    if (/\|\s*archive-?url\s*=\s*[^|}\s]+/i.test(uncommented) || /\{\{\s*webarchive\b/i.test(uncommented)) {
-        score += 1000;
-    }
-    const metaFields = [
-        /\|\s*title\s*=\s*[^|}\s]+/i,
-        /\|\s*(?:author\d*|last\d*)\s*=\s*[^|}\s]+/i,
-        /\|\s*(?:date|year)\s*=\s*[^|}\s]+/i,
-        /\|\s*(?:doi|isbn|pmid|pmc|jstor|arxiv)\s*=\s*[^|}\s]+/i,
-        /\|\s*(?:publisher|work|website|newspaper|journal)\s*=\s*[^|}\s]+/i
-    ];
-    for (let i = 0; i < metaFields.length; i++) {
-        if (metaFields[i].test(uncommented)) {
-            score += 100;
-        }
-    }
-    return score;
+function _scoreRefQuality(refObj, conflictedNamesSet) {
+    return scoreCitationReferenceQuality(refObj, { conflictedNamesSet: conflictedNamesSet });
 }
-
-const _SAFE_ENRICH_PARAMS = [
-    { key: 'title', aliases: ['title', 'trans-title'] },
-    { key: 'author', aliases: ['author', 'author1', 'last', 'last1', 'authors'] },
-    { key: 'first', aliases: ['first', 'first1'] },
-    { key: 'date', aliases: ['date', 'year', 'publication-date'] },
-    { key: 'archive-url', aliases: ['archive-url', 'archiveurl'] },
-    { key: 'archive-date', aliases: ['archive-date', 'archivedate'] },
-    { key: 'url-status', aliases: ['url-status', 'deadurl', 'dead-url'] },
-    { key: 'access-date', aliases: ['access-date', 'accessdate'] },
-    { key: 'doi', aliases: ['doi'] },
-    { key: 'isbn', aliases: ['isbn'] },
-    { key: 'pmid', aliases: ['pmid'] },
-    { key: 'pmc', aliases: ['pmc'] },
-    { key: 'jstor', aliases: ['jstor'] },
-    { key: 'arxiv', aliases: ['arxiv'] },
-    { key: 'language', aliases: ['language', 'lang'] },
-    { key: 'publisher', aliases: ['publisher'] },
-    { key: 'work', aliases: ['work', 'website', 'newspaper', 'journal', 'magazine'] }
-];
 
 function _isSingleTopLevelHarvOrCiteTemplate(content) {
     // Allow trailing {{Dead link}} / punctuation after one citation or harv* template
@@ -2993,98 +3849,24 @@ function _isSingleTopLevelHarvOrCiteTemplate(content) {
         .replace(/[.\s।,;]+$/, '')
         .trim();
     if (!cleaned.startsWith(OPEN_TPL) || !cleaned.endsWith(CLOSE_TPL)) return false;
-    if (!/^\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:cite[\s_a-z]*|citation|harv(?:nb|col|colnb|s|txt)?|उद्धरण|सन्दर्भ|वेब\s+सन्दर्भ|पुस्तक\s+सन्दर्भ|समाचार\s+सन्दर्भ)(?=[|\s}])/i.test(cleaned)) {
+    if (!/^\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:cite[\s_a-z0-9]*|citation|harv(?:nb|col|colnb|s|txt)?|उद्धरण|सन्दर्भ|संदर्भ|वेब\s+सन्दर्भ|वेब\s+संदर्भ|पुस्तक\s+सन्दर्भ|पुस्तक\s+संदर्भ|समाचार\s+सन्दर्भ|समाचार\s+संदर्भ|पत्रिका\s+सन्दर्भ|पत्रिका\s+संदर्भ)(?=[|\s}])/i.test(cleaned)) {
         return false;
     }
-    let depth = 0;
-    for (let i = 0; i < cleaned.length - 1; ) {
-        if (cleaned.startsWith(OPEN_TPL, i)) {
-            depth++;
-            i += 2;
-        } else if (cleaned.startsWith(CLOSE_TPL, i)) {
-            depth--;
-            i += 2;
-            if (depth === 0) {
-                return i === cleaned.length;
-            }
-        } else {
-            i++;
-        }
-    }
-    return false;
+    const parsed = parseCitationTemplateStructure(cleaned);
+    return parsed.found && parsed.balanced && parsed.isSingleTopLevel;
 }
 
 function _isSingleTopLevelCiteTemplate(content) {
-    const trimmed = String(content || '').trim();
-    if (!trimmed.startsWith(OPEN_TPL) || !trimmed.endsWith(CLOSE_TPL)) return false;
-    if (!/^\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:cite[\s_a-z]*|citation|उद्धरण|सन्दर्भ)(?=[|\s}])/i.test(trimmed)) {
-        return false;
-    }
-    let depth = 0;
-    for (let i = 0; i < trimmed.length - 1; ) {
-        if (trimmed.startsWith(OPEN_TPL, i)) {
-            depth++;
-            i += 2;
-        } else if (trimmed.startsWith(CLOSE_TPL, i)) {
-            depth--;
-            i += 2;
-            if (depth === 0) {
-                return i === trimmed.length;
-            }
-        } else {
-            i++;
-        }
-    }
-    return false;
+    const parsed = parseCitationTemplateStructure(content);
+    return parsed.found && parsed.balanced && parsed.isSingleTopLevel && (parsed.isStandardCite || isStandardCitationTemplateName(parsed.templateName));
+}
+
+function _enrichMasterTemplateContentWithMeta(masterContent, cluster, conflictedNamesSet) {
+    return enrichCanonicalCitationTemplate(masterContent, cluster, { conflictedNamesSet: conflictedNamesSet });
 }
 
 function _enrichMasterTemplateContent(masterContent, cluster) {
-    if (!Array.isArray(cluster) || cluster.length < 2 || !_isSingleTopLevelCiteTemplate(masterContent)) {
-        return masterContent;
-    }
-
-    const insertions = [];
-    for (let p = 0; p < _SAFE_ENRICH_PARAMS.length; p++) {
-        const spec = _SAFE_ENRICH_PARAMS[p];
-        const existingInMaster = extractBalancedParamValue(masterContent, spec.aliases);
-        if (existingInMaster.length > 0) continue;
-        if (spec.key === 'first' && extractBalancedParamValue(masterContent, ['author', 'author1', 'authors']).length > 0) {
-            continue;
-        }
-
-        for (let c = 0; c < cluster.length; c++) {
-            const donorContent = cluster[c].content;
-            if (!donorContent || !_isSingleTopLevelCiteTemplate(donorContent)) continue;
-            const donorVals = extractBalancedParamValue(donorContent, [spec.key]);
-            if (donorVals.length > 0 && donorVals[0]) {
-                insertions.push('|' + spec.key + '=' + donorVals[0]);
-                break;
-            }
-            let foundAliasVal = '';
-            for (let a = 0; a < spec.aliases.length; a++) {
-                const aliasVals = extractBalancedParamValue(donorContent, [spec.aliases[a]]);
-                if (aliasVals.length > 0 && aliasVals[0]) {
-                    foundAliasVal = '|' + spec.aliases[a] + '=' + aliasVals[0];
-                    break;
-                }
-            }
-            if (foundAliasVal) {
-                insertions.push(foundAliasVal);
-                break;
-            }
-        }
-    }
-
-    if (insertions.length === 0) {
-        return masterContent;
-    }
-
-    const trimmed = masterContent.trim();
-    const closeIdx = trimmed.lastIndexOf(CLOSE_TPL);
-    if (closeIdx === -1) return masterContent;
-
-    const beforeClose = trimmed.slice(0, closeIdx).replace(/\s+$/, '');
-    return beforeClose + insertions.join('') + CLOSE_TPL;
+    return _enrichMasterTemplateContentWithMeta(masterContent, cluster, null).content;
 }
 
 function _buildRTemplateRenameOps(wikitext, ignoredRanges, renamedOldNamesMap) {
@@ -3308,6 +4090,30 @@ function _getLazyIsSingleCiteOrHarv(refObj) {
     return refObj.isSingleCiteOrHarv;
 }
 
+function _getLazyTplStruct(refObj) {
+    if (refObj._tplStruct === undefined) {
+        refObj._tplStruct = parseCitationTemplateStructure(refObj.content);
+    }
+    return refObj._tplStruct;
+}
+
+function _meetsSimilarityWithReorderedTemplateSupport(baseRef, candRef, requiredSim) {
+    if (requiredSim <= 0) return true;
+    const charSim = calculateSimilarityPct(baseRef.normContent, candRef.normContent, requiredSim);
+    if (charSim >= requiredSim) return true;
+
+    const bTpl = _getLazyTplStruct(baseRef);
+    const cTpl = _getLazyTplStruct(candRef);
+    if (bTpl.found && bTpl.balanced && bTpl.isStandardCite && cTpl.found && cTpl.balanced && cTpl.isStandardCite) {
+        const bt = (bTpl.params.title || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        const ct = (cTpl.params.title || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (bt && ct && bt === ct) {
+            return calculateTokenSimilarityPct(baseRef.normContent, candRef.normContent) >= requiredSim;
+        }
+    }
+    return false;
+}
+
 function _areRefsCompatibleForClustering(baseRef, candRef, criteria, minSim, useRpTemplate) {
     if (baseRef.group !== candRef.group) return { match: false, rpNeeded: false };
 
@@ -3342,7 +4148,7 @@ function _areRefsCompatibleForClustering(baseRef, candRef, criteria, minSim, use
         const exactDiff = (baseRef.diffKey === candRef.diffKey);
         if (exactDiff) {
             const requiredSim = baseRef.isGenericRoot ? Math.max(minSim, 80) : minSim;
-            if (requiredSim <= 0 || calculateSimilarityPct(baseRef.normContent, candRef.normContent, requiredSim) >= requiredSim) {
+            if (_meetsSimilarityWithReorderedTemplateSupport(baseRef, candRef, requiredSim)) {
                 return { match: true, rpNeeded: false };
             }
             return { match: false, rpNeeded: false };
@@ -3646,32 +4452,66 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
         const ldrAnchor = clusterObj.ldrAnchor;
         const isSelected = !selectedSet || selectedSet.has(c);
 
-        // 2-pass canonical name selection: prefer LDR anchor, else valid non-integer non-conflicted name, else generate
+        // Select highest-quality canonical reference in the cluster first (tie-break: earliest)
+        let bestRef = cluster[0];
+        let bestScore = _scoreRefQuality(bestRef, conflictedNamesSet);
+        for (let b = 1; b < cluster.length; b++) {
+            const candScore = _scoreRefQuality(cluster[b], conflictedNamesSet);
+            if (candScore > bestScore) {
+                bestRef = cluster[b];
+                bestScore = candScore;
+            }
+        }
+
+        // Multi-pass canonical name selection:
+        // 1) LDR anchor -> 2) bestRef's meaningful non-conflicted name -> 3) cluster meaningful name
+        // -> 4) bestRef/cluster valid non-integer auto-name -> 5) generated target slug
         let chosenName = ldrAnchor ? ldrAnchor.name : '';
+        const isUsableClusterName = function (candName) {
+            return isValidRefName(candName) && !conflictedNamesSet.has(clusterGroup + '::' + candName);
+        };
+        if (!chosenName && isUsableClusterName(bestRef.name) && isMeaningfulUserRefName(bestRef.name)) {
+            chosenName = bestRef.name;
+        }
         if (!chosenName) {
             for (let m = 0; m < cluster.length; m++) {
-                const candName = cluster[m].name;
-                if (isValidRefName(candName) && !conflictedNamesSet.has(clusterGroup + '::' + candName)) {
-                    chosenName = candName;
+                if (isUsableClusterName(cluster[m].name) && isMeaningfulUserRefName(cluster[m].name)) {
+                    chosenName = cluster[m].name;
+                    break;
+                }
+            }
+        }
+        if (!chosenName && isUsableClusterName(bestRef.name)) {
+            chosenName = bestRef.name;
+        }
+        if (!chosenName) {
+            for (let m = 0; m < cluster.length; m++) {
+                if (isUsableClusterName(cluster[m].name)) {
+                    chosenName = cluster[m].name;
                     break;
                 }
             }
         }
         if (!chosenName) {
-            chosenName = generateRefNameFromTarget(cluster[0].targetKey, usedNamesExact, nameCounter);
+            chosenName = generateRefNameFromTarget(bestRef.targetKey || cluster[0].targetKey, usedNamesExact, nameCounter);
         }
 
+        const enrichRes = ldrAnchor
+            ? { content: '', enrichedFields: [] }
+            : _enrichMasterTemplateContentWithMeta(bestRef.content, cluster, conflictedNamesSet);
         const clusterMinSim = _computeClusterMinSimPct(cluster);
 
         detailsList.push({
             clusterIndex: c,
             selected: isSelected,
             refName: chosenName,
-            url: cluster[0].primaryUrl || cluster[0].targetKey || '(समान पाठ सन्दर्भ)',
+            url: bestRef.primaryUrl || cluster[0].primaryUrl || bestRef.targetKey || cluster[0].targetKey || '(समान पाठ सन्दर्भ)',
             count: ldrAnchor ? (cluster.length + 1) : cluster.length,
             minSimPct: clusterMinSim,
             isRpCluster: clusterObj.isRpCluster,
-            isLdrMatch: Boolean(ldrAnchor)
+            isLdrMatch: Boolean(ldrAnchor),
+            canonicalUpgraded: !ldrAnchor && bestRef !== cluster[0],
+            enrichedFields: enrichRes.enrichedFields.slice()
         });
 
         if (!isSelected) {
@@ -3716,17 +4556,7 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
             continue;
         }
 
-        let bestRef = cluster[0];
-        let bestScore = _scoreRefQuality(bestRef);
-        for (let b = 1; b < cluster.length; b++) {
-            const candScore = _scoreRefQuality(cluster[b]);
-            if (candScore > bestScore) {
-                bestRef = cluster[b];
-                bestScore = candScore;
-            }
-        }
-
-        let masterContent = _enrichMasterTemplateContent(bestRef.content, cluster);
+        let masterContent = enrichRes.content;
         if (clusterObj.isRpCluster) {
             masterContent = stripPageLocatorsForRp(masterContent);
         }
@@ -4484,12 +5314,57 @@ function _vpExtractBodyBlocks(rootEl) {
         if (!fullText) continue;
         blocks.push({
             tag: el.tagName ? el.tagName.toLowerCase() : 'p',
+            el: el,
             html: el.innerHTML,
             textWithRefs: fullText,
             baseProseKey: _vpGetBaseProseKey(el)
         });
     }
     return blocks;
+}
+
+function _vpExtractCiteTargetKeys(el, cleanCiteText) {
+    const keys = new Set();
+    if (el && el.querySelectorAll) {
+        const links = el.querySelectorAll('a[href]');
+        for (let i = 0; i < links.length; i++) {
+            const href = (links[i].getAttribute('href') || '').trim();
+            if (!href || href.charAt(0) === '#') continue;
+            const normExt = normalizeExternalUrl(href);
+            if (normExt) {
+                const uk = normalizeUrlKey(normExt);
+                if (uk) keys.add('url:' + uk);
+            }
+            const hrefIds = extractIdentifiersFromText(href);
+            for (let k = 0; k < hrefIds.length; k++) {
+                keys.add(hrefIds[k].type + ':' + hrefIds[k].value);
+            }
+        }
+    }
+    const bareUrlRe = /(?:https?:)?\/\/[^\s|<>"'\[\]{}]+/gi;
+    let um;
+    const rawTxt = String(cleanCiteText || '');
+    while ((um = bareUrlRe.exec(rawTxt)) !== null) {
+        const normBare = normalizeExternalUrl(um[0]);
+        if (normBare) {
+            const bk = normalizeUrlKey(normBare);
+            if (bk) keys.add('url:' + bk);
+        }
+    }
+    const textIds = extractIdentifiersFromText(cleanCiteText || '');
+    for (let t = 0; t < textIds.length; t++) {
+        keys.add(textIds[t].type + ':' + textIds[t].value);
+    }
+    return keys;
+}
+
+function _vpHasTargetKeyOverlap(keysA, keysB) {
+    if (!keysA || !keysB || keysA.size === 0 || keysB.size === 0) return false;
+    let shared = false;
+    keysA.forEach(function (k) {
+        if (keysB.has(k)) shared = true;
+    });
+    return shared;
 }
 
 function _vpExtractRefListItems(rootEl) {
@@ -4501,11 +5376,13 @@ function _vpExtractRefListItems(rootEl) {
         const ol = lists[l];
         if (ol.closest && ol.closest('li')) continue;
         const lis = Array.from(ol.children || []);
+        let localCounter = 0;
         for (let i = 0; i < lis.length; i++) {
             const li = lis[i];
             if (!li.tagName || li.tagName.toLowerCase() !== 'li' || seenLis.has(li)) continue;
             seenLis.add(li);
             globalCounter++;
+            localCounter++;
             const refTextSpan = li.querySelector('.reference-text') || li;
             const normText = _vpGetNormalizedTextWithRefs(refTextSpan);
             const clone = refTextSpan.cloneNode(true);
@@ -4513,13 +5390,19 @@ function _vpExtractRefListItems(rootEl) {
             for (let b = 0; b < backlinks.length; b++) {
                 if (backlinks[b].parentNode) backlinks[b].parentNode.removeChild(backlinks[b]);
             }
-            const cleanCiteText = _vpGetNormalizedTextWithRefs(clone);
+            const cleanCiteText = _vpGetNormalizedTextWithRefs(clone) || normText;
+            const normCiteText = normalizeCitationTextForComparison(cleanCiteText);
+            const targetKeys = _vpExtractCiteTargetKeys(clone, cleanCiteText);
             const backlinkCount = li.querySelectorAll('.mw-cite-backlink a').length || (li.querySelector('.mw-cite-backlink') ? 1 : 0);
             items.push({
                 num: globalCounter,
+                localNum: localCounter,
+                listIndex: l,
                 id: li.id || ('ref-' + globalCounter),
                 html: li.innerHTML,
-                cleanCiteText: cleanCiteText || normText,
+                cleanCiteText: cleanCiteText,
+                normCiteText: normCiteText,
+                targetKeys: targetKeys,
                 backlinkCount: backlinkCount
             });
         }
@@ -4527,12 +5410,450 @@ function _vpExtractRefListItems(rootEl) {
     return items;
 }
 
-function _vpHighlightRefMarkup(html) {
-    // Wrap inline Cite superscripts/rp spans visually inside diff snippets without corrupting HTML
-    return String(html || '').replace(
-        /(<sup\b[^>]*class="[^"]*\breference\b[^"]*"[^>]*>[\s\S]*?<\/sup>|<span\b[^>]*class="[^"]*\breference\b[^"]*"[^>]*>[\s\S]*?<\/span>)/gi,
-        '<mark class="drm-vdiff-ref-mark">$1</mark>'
-    );
+function _vpDevanagariDigitsToAscii(str) {
+    return String(str || '').replace(/[\u0966-\u096F]/g, function (ch) {
+        return String(ch.charCodeAt(0) - 0x0966);
+    });
+}
+
+function _vpParseSupReferenceMeta(supEl) {
+    const rawText = _vpGetNormalizedTextWithRefs(supEl);
+    const stripped = rawText.replace(/^\[+|\]+$/g, '').trim();
+    const asciiText = _vpDevanagariDigitsToAscii(stripped);
+    const numMatch = /(\d+)\s*$/.exec(asciiText);
+    const num = numMatch ? parseInt(numMatch[1], 10) : null;
+    const anchor = supEl.querySelector ? supEl.querySelector('a[href^="#"]') : null;
+    const href = anchor ? (anchor.getAttribute('href') || '') : '';
+    const noteId = href.charAt(0) === '#' ? href.slice(1) : '';
+    return {
+        rawText: rawText,
+        label: stripped || rawText,
+        num: num,
+        noteId: noteId
+    };
+}
+
+function _vpScoreRefListPair(oRef, nRef) {
+    if (oRef.listIndex !== nRef.listIndex) return 0;
+    if (oRef.cleanCiteText && oRef.cleanCiteText === nRef.cleanCiteText) return 1000;
+    if (oRef.normCiteText && oRef.normCiteText === nRef.normCiteText) return 950;
+    const tokSim = calculateTokenSimilarityPct(oRef.cleanCiteText, nRef.cleanCiteText);
+    const sharedTarget = _vpHasTargetKeyOverlap(oRef.targetKeys, nRef.targetKeys);
+    if (sharedTarget) {
+        return 450 + tokSim + (oRef.num === nRef.num ? 560 : 0);
+    }
+    if (tokSim >= 65) {
+        return 500 + tokSim * 4;
+    }
+    return 0;
+}
+
+function _vpAlignReferenceLists(oldRefs, newRefs) {
+    const n = oldRefs.length;
+    const m = newRefs.length;
+    const cols = m + 1;
+    const dp = new Float64Array((n + 1) * cols);
+
+    for (let i = n - 1; i >= 0; i--) {
+        for (let j = m - 1; j >= 0; j--) {
+            let best = Math.max(dp[(i + 1) * cols + j], dp[i * cols + (j + 1)]);
+            const baseScore = _vpScoreRefListPair(oldRefs[i], newRefs[j]);
+            if (baseScore > 0) {
+                // Slightly favor pairing earlier original items over redundant later duplicates
+                const tieBias = (n - i) * 0.001 + (oldRefs[i].num === newRefs[j].num ? 0.0001 : 0);
+                const pairTotal = baseScore + tieBias + dp[(i + 1) * cols + (j + 1)];
+                if (pairTotal > best) best = pairTotal;
+            }
+            dp[i * cols + j] = best;
+        }
+    }
+
+    const oldToNewIdx = new Array(n).fill(-1);
+    const newToOldIdx = new Array(m).fill(-1);
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+        const baseScore = _vpScoreRefListPair(oldRefs[i], newRefs[j]);
+        const cur = dp[i * cols + j];
+        if (baseScore > 0) {
+            const tieBias = (n - i) * 0.001 + (oldRefs[i].num === newRefs[j].num ? 0.0001 : 0);
+            if (Math.abs(cur - (baseScore + tieBias + dp[(i + 1) * cols + (j + 1)])) < 1e-6) {
+                oldToNewIdx[i] = j;
+                newToOldIdx[j] = i;
+                i++;
+                j++;
+                continue;
+            }
+        }
+        if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+            i++;
+        } else {
+            j++;
+        }
+    }
+
+    const mergeChildCountByNewIdx = new Array(m).fill(0);
+    const oldMergedIntoNewIdx = new Array(n).fill(-1);
+
+    for (let oi = 0; oi < n; oi++) {
+        if (oldToNewIdx[oi] !== -1) continue;
+        const oRef = oldRefs[oi];
+        let bestNewIdx = -1;
+        let bestMatchStrength = 0;
+        for (let nj = 0; nj < m; nj++) {
+            if (newToOldIdx[nj] === -1) continue;
+            const nRef = newRefs[nj];
+            if (nRef.listIndex !== oRef.listIndex) continue;
+            let strength = 0;
+            if (oRef.cleanCiteText && oRef.cleanCiteText === nRef.cleanCiteText) strength = 1000;
+            else if (oRef.normCiteText && oRef.normCiteText === nRef.normCiteText) strength = 950;
+            else if (_vpHasTargetKeyOverlap(oRef.targetKeys, nRef.targetKeys)) strength = 600 + calculateTokenSimilarityPct(oRef.cleanCiteText, nRef.cleanCiteText);
+            else {
+                const tok = calculateTokenSimilarityPct(oRef.cleanCiteText, nRef.cleanCiteText);
+                if (tok >= 75) strength = 400 + tok;
+            }
+            if (strength > bestMatchStrength) {
+                bestMatchStrength = strength;
+                bestNewIdx = nj;
+            }
+        }
+        if (bestNewIdx !== -1) {
+            oldMergedIntoNewIdx[oi] = bestNewIdx;
+            mergeChildCountByNewIdx[bestNewIdx]++;
+        }
+    }
+
+    const oldByNum = new Map();
+    const oldById = new Map();
+    const newByNum = new Map();
+    const newById = new Map();
+
+    const annotatedOldRefs = oldRefs.map(function (item, idx) {
+        const matchedNj = oldToNewIdx[idx];
+        let entry;
+        if (matchedNj !== -1) {
+            const targetNew = newRefs[matchedNj];
+            const isShiftedUp = targetNew.num < item.num;
+            const isUpdated = item.cleanCiteText !== targetNew.cleanCiteText;
+            const isMergedTarget = mergeChildCountByNewIdx[matchedNj] > 0 || targetNew.backlinkCount > item.backlinkCount;
+            entry = Object.assign({}, item, {
+                status: isShiftedUp ? 'shifted_up' : (isUpdated ? 'updated' : (isMergedTarget ? 'merged_target' : 'kept')),
+                oldNum: item.num,
+                newNum: targetNew.num,
+                mergedIntoNewNum: null,
+                contentUpdated: isUpdated,
+                isMergeTarget: isMergedTarget
+            });
+        } else if (oldMergedIntoNewIdx[idx] !== -1) {
+            const targetNew = newRefs[oldMergedIntoNewIdx[idx]];
+            entry = Object.assign({}, item, {
+                status: 'removed',
+                isMergedOld: true,
+                oldNum: item.num,
+                newNum: null,
+                mergedIntoNewNum: targetNew.num,
+                contentUpdated: false
+            });
+        } else {
+            entry = Object.assign({}, item, {
+                status: 'removed',
+                isMergedOld: false,
+                oldNum: item.num,
+                newNum: null,
+                mergedIntoNewNum: null,
+                contentUpdated: false
+            });
+        }
+        oldByNum.set(item.num, entry);
+        if (item.id) oldById.set(item.id, entry);
+        return entry;
+    });
+
+    let shiftedUpRefCount = 0;
+    const annotatedNewRefs = newRefs.map(function (item, idx) {
+        const matchedOi = newToOldIdx[idx];
+        let entry;
+        if (matchedOi !== -1) {
+            const origOld = oldRefs[matchedOi];
+            const isShiftedUp = item.num < origOld.num;
+            const isShiftedDown = item.num > origOld.num;
+            const isUpdated = origOld.cleanCiteText !== item.cleanCiteText;
+            const isMergedTarget = mergeChildCountByNewIdx[idx] > 0 || item.backlinkCount > origOld.backlinkCount;
+            let status = 'kept';
+            if (isShiftedUp) {
+                status = 'shifted_up';
+                shiftedUpRefCount++;
+            } else if (isUpdated) {
+                status = 'updated';
+            } else if (isMergedTarget) {
+                status = 'merged';
+            } else if (isShiftedDown) {
+                status = 'shifted_down';
+            }
+            const tooltip = isShiftedUp
+                ? ('नीचे से ऊपर खिसका: [' + origOld.num + '] → [' + item.num + ']')
+                : (isUpdated
+                    ? ('अद्यतन सन्दर्भ: [' + item.num + ']')
+                    : (isMergedTarget ? ('एकीकृत मुख्य सन्दर्भ: [' + item.num + ']') : ('सन्दर्भ [' + item.num + ']')));
+            entry = Object.assign({}, item, {
+                status: status,
+                oldNum: origOld.num,
+                newNum: item.num,
+                tooltip: tooltip,
+                wasAlsoMerged: isMergedTarget,
+                contentUpdated: isUpdated
+            });
+        } else {
+            entry = Object.assign({}, item, {
+                status: 'updated',
+                oldNum: null,
+                newNum: item.num,
+                tooltip: 'अद्यतन/नया सन्दर्भ: [' + item.num + ']',
+                wasAlsoMerged: item.backlinkCount > 1,
+                contentUpdated: true
+            });
+        }
+        newByNum.set(item.num, entry);
+        if (item.id) newById.set(item.id, entry);
+        return entry;
+    });
+
+    return {
+        annotatedOldRefs: annotatedOldRefs,
+        annotatedNewRefs: annotatedNewRefs,
+        oldByNum: oldByNum,
+        oldById: oldById,
+        newByNum: newByNum,
+        newById: newById,
+        shiftedUpRefCount: shiftedUpRefCount
+    };
+}
+
+function _vpFindAdjacentRpSpan(supEl) {
+    if (!supEl) return null;
+    const nx = supEl.nextElementSibling;
+    if (nx && nx.tagName && nx.tagName.toLowerCase() === 'span' && nx.classList && nx.classList.contains('reference')) {
+        return nx;
+    }
+    return null;
+}
+
+function _vpWrapNodeWithEl(doc, targetEl, tagName, className, titleText, extraAttrs) {
+    if (!targetEl || !targetEl.parentNode) return null;
+    const wrapper = doc.createElement(tagName);
+    if (className) wrapper.className = className;
+    if (titleText) wrapper.setAttribute('title', titleText);
+    if (extraAttrs) {
+        const keys = Object.keys(extraAttrs);
+        for (let k = 0; k < keys.length; k++) {
+            wrapper.setAttribute(keys[k], String(extraAttrs[keys[k]]));
+        }
+    }
+    targetEl.parentNode.insertBefore(wrapper, targetEl);
+    wrapper.appendChild(targetEl);
+    return wrapper;
+}
+
+function _vpAlignSupTokens(oldMetas, newMetas, alignment) {
+    const n = oldMetas.length;
+    const m = newMetas.length;
+    if (n === m) {
+        const exactPairs = [];
+        for (let k = 0; k < n; k++) exactPairs.push([k, k]);
+        return { pairs: exactPairs };
+    }
+
+    const cols = m + 1;
+    const dp = new Float64Array((n + 1) * cols);
+
+    function pairWeight(om, nm) {
+        const oInfo = (om.noteId && alignment.oldById.get(om.noteId)) || (om.num !== null ? alignment.oldByNum.get(om.num) : null);
+        if (oInfo) {
+            if (oInfo.newNum !== null && nm.num !== null && oInfo.newNum === nm.num) return 20;
+            if (oInfo.mergedIntoNewNum !== null && nm.num !== null && oInfo.mergedIntoNewNum === nm.num) return 12;
+        }
+        if (om.num !== null && nm.num !== null && om.num === nm.num) return 8;
+        return 1;
+    }
+
+    for (let i = n - 1; i >= 0; i--) {
+        for (let j = m - 1; j >= 0; j--) {
+            let best = Math.max(dp[(i + 1) * cols + j], dp[i * cols + (j + 1)]);
+            const w = pairWeight(oldMetas[i], newMetas[j]) + (n - i) * 0.001;
+            const take = w + dp[(i + 1) * cols + (j + 1)];
+            if (take > best) best = take;
+            dp[i * cols + j] = best;
+        }
+    }
+
+    const pairs = [];
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+        const w = pairWeight(oldMetas[i], newMetas[j]) + (n - i) * 0.001;
+        if (Math.abs(dp[i * cols + j] - (w + dp[(i + 1) * cols + (j + 1)])) < 1e-6) {
+            pairs.push([i, j]);
+            i++;
+            j++;
+        } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+            i++;
+        } else {
+            j++;
+        }
+    }
+    return { pairs: pairs };
+}
+
+function _vpAnnotateChangedBlockPair(doc, ob, nb, alignment) {
+    const oldClone = ob.el.cloneNode(true);
+    const newClone = nb.el.cloneNode(true);
+
+    const oldSups = Array.from(oldClone.querySelectorAll('sup.reference'));
+    const newSups = Array.from(newClone.querySelectorAll('sup.reference'));
+
+    const oldMetas = oldSups.map(_vpParseSupReferenceMeta);
+    const newMetas = newSups.map(_vpParseSupReferenceMeta);
+
+    const aligned = _vpAlignSupTokens(oldMetas, newMetas, alignment);
+    const pairedOld = new Set();
+    const pairedNew = new Set();
+
+    let hasDirectChange = false;
+    let hasShiftUp = false;
+    let shiftUpCount = 0;
+
+    for (let p = 0; p < aligned.pairs.length; p++) {
+        const oi = aligned.pairs[p][0];
+        const nj = aligned.pairs[p][1];
+        pairedOld.add(oi);
+        pairedNew.add(nj);
+
+        const oSup = oldSups[oi];
+        const nSup = newSups[nj];
+        const om = oldMetas[oi];
+        const nm = newMetas[nj];
+
+        const oInfo = (om.noteId && alignment.oldById.get(om.noteId)) || (om.num !== null ? alignment.oldByNum.get(om.num) : null);
+        const nInfo = (nm.noteId && alignment.newById.get(nm.noteId)) || (nm.num !== null ? alignment.newByNum.get(nm.num) : null);
+
+        const oRp = _vpFindAdjacentRpSpan(oSup);
+        const nRp = _vpFindAdjacentRpSpan(nSup);
+        const oRpText = oRp ? _vpGetNormalizedTextWithRefs(oRp) : '';
+        const nRpText = nRp ? _vpGetNormalizedTextWithRefs(nRp) : '';
+        if (nRp && oRpText !== nRpText) {
+            _vpWrapNodeWithEl(doc, nRp, 'ins', 'drm-vdiff-inline-add', 'पृष्ठ संख्या ({{rp}}) जोड़ी गई');
+            hasDirectChange = true;
+        }
+
+        const isPairedShiftUp = Boolean(
+            om.num !== null &&
+            nm.num !== null &&
+            nm.num < om.num &&
+            (
+                (oInfo && oInfo.status === 'shifted_up' && oInfo.newNum === nm.num) ||
+                (nInfo && nInfo.status === 'shifted_up' && (!oInfo || (!oInfo.isMergedOld && oInfo.status !== 'removed')))
+            )
+        );
+
+        const isDirectMergeOrReplace = !isPairedShiftUp && Boolean(
+            (oInfo && (oInfo.isMergedOld || oInfo.status === 'removed')) ||
+            (om.num !== null && nm.num !== null && om.num !== nm.num)
+        );
+
+        if (isPairedShiftUp) {
+            const tip = 'नीचे से ऊपर खिसका: [' + om.label + '] → [' + nm.label + ']';
+            _vpWrapNodeWithEl(doc, oSup, 'span', 'drm-vdiff-inline-shift-orig', tip);
+            const badge = doc.createElement('span');
+            badge.className = 'drm-vdiff-ref-shifted drm-vdiff-inline-shifted';
+            badge.setAttribute('title', tip);
+            badge.setAttribute('data-old-num', String(om.num));
+            badge.setAttribute('data-new-num', String(nm.num));
+            badge.textContent = '^[' + nm.label + ']';
+            if (nSup.parentNode) {
+                nSup.parentNode.replaceChild(badge, nSup);
+            }
+            hasShiftUp = true;
+            shiftUpCount++;
+        } else if (isDirectMergeOrReplace) {
+            const oldTip = 'हटाया गया / विलय से बदला पुराना सन्दर्भ: [' + om.label + '] → [' + nm.label + ']';
+            const newTip = 'एकीकृत सन्दर्भ: [' + om.label + '] → [' + nm.label + ']';
+            _vpWrapNodeWithEl(doc, oSup, 'del', 'drm-vdiff-inline-del', oldTip);
+            _vpWrapNodeWithEl(doc, nSup, 'ins', 'drm-vdiff-inline-add', newTip);
+            hasDirectChange = true;
+        } else if (
+            (oInfo && oInfo.contentUpdated) ||
+            (nInfo && nInfo.status === 'updated')
+        ) {
+            _vpWrapNodeWithEl(doc, oSup, 'mark', 'drm-vdiff-ref-mark', 'सन्दर्भ [' + om.label + ']');
+            _vpWrapNodeWithEl(doc, nSup, 'ins', 'drm-vdiff-inline-add', 'अद्यतन मुख्य सन्दर्भ: [' + nm.label + ']');
+            hasDirectChange = true;
+        } else {
+            _vpWrapNodeWithEl(doc, oSup, 'mark', 'drm-vdiff-ref-mark', '');
+            _vpWrapNodeWithEl(doc, nSup, 'mark', 'drm-vdiff-ref-mark', '');
+        }
+    }
+
+    for (let oi = 0; oi < oldSups.length; oi++) {
+        if (pairedOld.has(oi)) continue;
+        const om = oldMetas[oi];
+        _vpWrapNodeWithEl(
+            doc,
+            oldSups[oi],
+            'del',
+            'drm-vdiff-inline-del',
+            'हटाया गया / समेकित सन्दर्भ: [' + om.label + ']'
+        );
+        hasDirectChange = true;
+    }
+
+    for (let nj = 0; nj < newSups.length; nj++) {
+        if (pairedNew.has(nj)) continue;
+        const nm = newMetas[nj];
+        const nInfo = (nm.noteId && alignment.newById.get(nm.noteId)) || (nm.num !== null ? alignment.newByNum.get(nm.num) : null);
+        if (nInfo && nInfo.status === 'shifted_up') {
+            const tip = nInfo.tooltip || ('नीचे से ऊपर खिसका: [' + nInfo.oldNum + '] → [' + nm.label + ']');
+            const badge = doc.createElement('span');
+            badge.className = 'drm-vdiff-ref-shifted drm-vdiff-inline-shifted';
+            badge.setAttribute('title', tip);
+            badge.setAttribute('data-old-num', String(nInfo.oldNum));
+            badge.setAttribute('data-new-num', String(nm.num));
+            badge.textContent = '^[' + nm.label + ']';
+            if (newSups[nj].parentNode) {
+                newSups[nj].parentNode.replaceChild(badge, newSups[nj]);
+            }
+            hasShiftUp = true;
+            shiftUpCount++;
+        } else {
+            _vpWrapNodeWithEl(
+                doc,
+                newSups[nj],
+                'ins',
+                'drm-vdiff-inline-add',
+                'नया / एकीकृत सन्दर्भ: [' + nm.label + ']'
+            );
+            hasDirectChange = true;
+        }
+    }
+
+    // Wrap any unannotated standalone <span class="reference"> ({{rp}}) that newly appeared in nb
+    const newSpans = Array.from(newClone.querySelectorAll('span.reference'));
+    for (let s = 0; s < newSpans.length; s++) {
+        const sp = newSpans[s];
+        if (sp.closest && sp.closest('ins.drm-vdiff-inline-add')) continue;
+        if (!sp.parentNode) continue;
+        // Preserve already handled, otherwise wrap subtly
+        _vpWrapNodeWithEl(doc, sp, 'mark', 'drm-vdiff-ref-mark', '');
+    }
+
+    return {
+        oldHtml: oldClone.innerHTML,
+        newHtml: newClone.innerHTML,
+        oldText: ob.textWithRefs,
+        newText: nb.textWithRefs,
+        hasDirectChange: hasDirectChange,
+        hasShiftUp: hasShiftUp,
+        shiftUpCount: shiftUpCount
+    };
 }
 
 function buildVisualDiffAndPreviewHtml(doc, oldHtml, newHtml, opts) {
@@ -4546,8 +5867,15 @@ function buildVisualDiffAndPreviewHtml(doc, oldHtml, newHtml, opts) {
     const oldRefs = _vpExtractRefListItems(oldRoot);
     const newRefs = _vpExtractRefListItems(newRoot);
 
+    const alignment = _vpAlignReferenceLists(oldRefs, newRefs);
+    const annotatedOldRefs = alignment.annotatedOldRefs;
+    const annotatedNewRefs = alignment.annotatedNewRefs;
+
     // Match body blocks by baseProseKey (cursor-aligned so repeated sentences don't cross-pair)
-    const changedBlocks = [];
+    const directChangedBlocks = [];
+    const shiftUpOnlyBlocks = [];
+    const otherRenumberBlocks = [];
+
     const unmatchedOldByKey = new Map();
     for (let i = 0; i < oldBlocks.length; i++) {
         const k = oldBlocks[i].baseProseKey;
@@ -4556,113 +5884,40 @@ function buildVisualDiffAndPreviewHtml(doc, oldHtml, newHtml, opts) {
         unmatchedOldByKey.get(k).push(oldBlocks[i]);
     }
 
+    let inlineShiftUpCount = 0;
     for (let j = 0; j < newBlocks.length; j++) {
         const nb = newBlocks[j];
         const queue = unmatchedOldByKey.get(nb.baseProseKey);
         if (queue && queue.length > 0) {
             const ob = queue.shift();
             if (ob.textWithRefs !== nb.textWithRefs || ob.html !== nb.html) {
-                changedBlocks.push({
-                    kind: 'changed',
-                    oldHtml: _vpHighlightRefMarkup(ob.html),
-                    newHtml: _vpHighlightRefMarkup(nb.html),
-                    oldText: ob.textWithRefs,
-                    newText: nb.textWithRefs
-                });
+                const annotated = _vpAnnotateChangedBlockPair(doc, ob, nb, alignment);
+                inlineShiftUpCount += annotated.shiftUpCount;
+                if (annotated.hasDirectChange) {
+                    directChangedBlocks.push(annotated);
+                } else if (annotated.hasShiftUp) {
+                    shiftUpOnlyBlocks.push(annotated);
+                } else {
+                    otherRenumberBlocks.push(annotated);
+                }
             }
         }
     }
 
-    // Track old vs new reference list counts (how many references were consolidated/removed)
-    const oldTextFreq = new Map();
-    const oldBacklinkMaxByText = new Map();
-    for (let r = 0; r < oldRefs.length; r++) {
-        const k = oldRefs[r].cleanCiteText;
-        oldTextFreq.set(k, (oldTextFreq.get(k) || 0) + 1);
-        const prevMax = oldBacklinkMaxByText.get(k) || 0;
-        if (oldRefs[r].backlinkCount > prevMax) {
-            oldBacklinkMaxByText.set(k, oldRefs[r].backlinkCount);
-        }
-    }
-    const newTextFreq = new Map();
-    for (let r = 0; r < newRefs.length; r++) {
-        const k = newRefs[r].cleanCiteText;
-        newTextFreq.set(k, (newTextFreq.get(k) || 0) + 1);
-    }
-
-    // Identify old refs whose frequency dropped in the updated reference list (merged duplicates)
-    const removedBracketSet = new Set();
-    const newConsumed = new Map();
-    const annotatedOldRefs = oldRefs.map(function (item) {
-        const used = newConsumed.get(item.cleanCiteText) || 0;
-        const avail = newTextFreq.get(item.cleanCiteText) || 0;
-        if (used < avail) {
-            newConsumed.set(item.cleanCiteText, used + 1);
-            return Object.assign({}, item, { status: 'kept' });
-        }
-        removedBracketSet.add('[' + item.num + ']');
-        return Object.assign({}, item, { status: 'removed' });
-    });
-
-    const oldConsumed = new Map();
-    const annotatedNewRefs = newRefs.map(function (item) {
-        const used = oldConsumed.get(item.cleanCiteText) || 0;
-        const origCount = oldTextFreq.get(item.cleanCiteText) || 0;
-        const oldMaxBacklinks = oldBacklinkMaxByText.get(item.cleanCiteText) || 0;
-        oldConsumed.set(item.cleanCiteText, used + 1);
-        const isMergedTarget = origCount > (newTextFreq.get(item.cleanCiteText) || 0) || item.backlinkCount > oldMaxBacklinks;
-        return Object.assign({}, item, {
-            status: origCount === 0 ? 'updated' : (isMergedTarget ? 'merged' : 'kept')
-        });
-    });
-
-    function isDirectBlockCitationChange(ob, nb) {
-        const rpRe = /class="[^"]*\breference\b[^"]*"/gi;
-        const obMarkCount = (ob.html.match(rpRe) || []).length;
-        const nbMarkCount = (nb.html.match(rpRe) || []).length;
-        if (obMarkCount !== nbMarkCount) return true;
-
-        const supRe = /href="#cite_note-([^"-]+)(?:-\d+)?"/gi;
-        const extractTargets = function (h) {
-            const arr = [];
-            let m;
-            supRe.lastIndex = 0;
-            while ((m = supRe.exec(h)) !== null) {
-                arr.push(/^\d+$/.test(m[1]) ? '' : m[1]);
-            }
-            return arr.join('|');
-        };
-        if (extractTargets(ob.html) !== extractTargets(nb.html)) return true;
-
-        let touchedRemoved = false;
-        removedBracketSet.forEach(function (bracket) {
-            if (ob.textWithRefs.indexOf(bracket) !== -1) {
-                touchedRemoved = true;
-            }
-        });
-        return touchedRemoved;
-    }
-
-    const directChangedBlocks = [];
-    const renumberChangedBlocks = [];
-    for (let c = 0; c < changedBlocks.length; c++) {
-        const blk = changedBlocks[c];
-        if (isDirectBlockCitationChange({ html: blk.oldHtml, textWithRefs: blk.oldText }, { html: blk.newHtml, textWithRefs: blk.newText })) {
-            directChangedBlocks.push(blk);
-        } else {
-            renumberChangedBlocks.push(blk);
-        }
-    }
-
+    const totalShiftUpCount = Math.max(alignment.shiftedUpRefCount, inlineShiftUpCount);
     const removedRefCount = Math.max(0, oldRefs.length - newRefs.length);
     const tplNote = options.templateRemoved
         ? ' | <span style="color:#14866d; font-weight:bold;">रखरखाव साँचा हटाया गया</span>'
+        : '';
+    const shiftStatNote = totalShiftUpCount > 0
+        ? ' | <span class="drm-vdiff-shift-stat">ऊपर खिसके (<code>^</code>): <b>' + totalShiftUpCount + '</b></span>'
         : '';
 
     const summaryBarHtml =
         '<div class="drm-vdiff-stats">' +
         '<span><strong>यथादृश्य सारांश:</strong> प्रत्यक्ष सन्दर्भ बदलाव: <b>' + directChangedBlocks.length + '</b>' +
-        (renumberChangedBlocks.length > 0 ? ' (+' + renumberChangedBlocks.length + ' क्रमांक-समायोजन)' : '') + ' | ' +
+        (otherRenumberBlocks.length > 0 ? ' (+' + otherRenumberBlocks.length + ' अन्य क्रमांक बदलाव)' : '') +
+        shiftStatNote + ' | ' +
         'सन्दर्भ क्रमांक: <b>' + oldRefs.length + '</b> → <b style="color:#14866d;">' + newRefs.length + '</b>' +
         (removedRefCount > 0 ? ' (<b>' + removedRefCount + '</b> एकीकृत/समेकित)' : '') +
         tplNote + '</span>' +
@@ -4672,7 +5927,16 @@ function buildVisualDiffAndPreviewHtml(doc, oldHtml, newHtml, opts) {
         '</div>' +
         '</div>';
 
-    // Panel 1: Semantic Visual Diff (direct changed inline citation paragraphs + optional renumber details + reference list)
+    const legendBarHtml =
+        '<div class="drm-vdiff-legend" aria-label="रंग-संकेत">' +
+        '<strong>रंग-संकेत:</strong> ' +
+        '<span class="drm-vdiff-legend-item"><mark class="drm-vdiff-ref-mark">[1]</mark> अपरिवर्तित</span>' +
+        '<span class="drm-vdiff-legend-item"><del class="drm-vdiff-legend-del">[3]</del> हटाया/विलय से बदला पुराना (लाल कटा हुआ)</span>' +
+        '<span class="drm-vdiff-legend-item"><ins class="drm-vdiff-legend-add">[1]</ins> नया / एकीकृत अथवा अद्यतन (हरा)</span>' +
+        '<span class="drm-vdiff-legend-item"><span class="drm-vdiff-ref-shifted drm-vdiff-legend-shifted" title="नीचे से ऊपर खिसका: [5] → [4]">^[4]</span> <b>^ व बैंगनी रंग:</b> नीचे से ऊपर खिसका सन्दर्भ (होवर पर पुराना→नया क्रमांक)</span>' +
+        '</div>';
+
+    // Panel 1: Semantic Visual Diff
     function renderBlockRows(list) {
         let rows = '<table class="drm-vdiff-table"><thead><tr><th style="width:50%;">पहले (मूल दृश्य)</th><th style="width:50%;">अब (एकीकृत दृश्य)</th></tr></thead><tbody>';
         for (let b = 0; b < list.length; b++) {
@@ -4685,16 +5949,23 @@ function buildVisualDiffAndPreviewHtml(doc, oldHtml, newHtml, opts) {
     }
 
     let blocksDiffHtml = '';
-    if (directChangedBlocks.length > 0 || renumberChangedBlocks.length > 0) {
+    if (directChangedBlocks.length > 0 || shiftUpOnlyBlocks.length > 0 || otherRenumberBlocks.length > 0) {
         blocksDiffHtml = '<div class="drm-vdiff-section">' +
-            '<div class="drm-vdiff-sec-title">१. मुख्य पाठ में बदले गए सन्दर्भ व फुटनोट क्रमांक (' + directChangedBlocks.length + ' प्रत्यक्ष)</div>';
+            '<div class="drm-vdiff-sec-title">१. मुख्य पाठ में बदले गए सन्दर्भ व फुटनोट क्रमांक (' +
+            directChangedBlocks.length + ' प्रत्यक्ष' +
+            (shiftUpOnlyBlocks.length > 0 ? ', ' + shiftUpOnlyBlocks.length + ' ऊपर खिसके' : '') +
+            ')</div>';
         if (directChangedBlocks.length > 0) {
             blocksDiffHtml += renderBlockRows(directChangedBlocks);
         }
-        if (renumberChangedBlocks.length > 0) {
+        if (shiftUpOnlyBlocks.length > 0) {
+            blocksDiffHtml += '<div class="drm-vdiff-shift-subbar">नीचे से ऊपर खिसककर आए सन्दर्भ क्रमांक (बैंगनी रंग व <code>^</code> चिन्ह):</div>' +
+                renderBlockRows(shiftUpOnlyBlocks);
+        }
+        if (otherRenumberBlocks.length > 0) {
             blocksDiffHtml += '<details style="padding:6px 10px; background:#f8f9fa; border-top:1px solid #eaecf0;">' +
-                '<summary style="cursor:pointer; font-size:12px; color:#54595d;">केवल फुटनोट क्रमांक खिसकने से अद्यतन अन्य ' + renumberChangedBlocks.length + ' अनुच्छेद देखें</summary>' +
-                '<div style="margin-top:6px;">' + renderBlockRows(renumberChangedBlocks) + '</div>' +
+                '<summary style="cursor:pointer; font-size:12px; color:#54595d;">केवल फुटनोट क्रमांक समायोजित अन्य ' + otherRenumberBlocks.length + ' अनुच्छेद देखें</summary>' +
+                '<div style="margin-top:6px;">' + renderBlockRows(otherRenumberBlocks) + '</div>' +
                 '</details>';
         }
         blocksDiffHtml += '</div>';
@@ -4712,7 +5983,11 @@ function buildVisualDiffAndPreviewHtml(doc, oldHtml, newHtml, opts) {
         for (let i = 0; i < annotatedOldRefs.length; i++) {
             const it = annotatedOldRefs[i];
             const cls = it.status === 'removed' ? 'drm-vdiff-ref-removed' : '';
-            const badge = it.status === 'removed' ? ' <span class="drm-vdiff-badge-del">[हटाया/एकीकृत]</span>' : '';
+            const badge = it.status === 'removed'
+                ? (it.mergedIntoNewNum
+                    ? ' <span class="drm-vdiff-badge-del">[विलय → ' + _vpEscapeHtml(it.mergedIntoNewNum) + ']</span>'
+                    : ' <span class="drm-vdiff-badge-del">[हटाया/एकीकृत]</span>')
+                : '';
             refsDiffHtml += '<li class="' + cls + '">' + it.html + badge + '</li>';
         }
         if (annotatedOldRefs.length === 0) {
@@ -4722,11 +5997,23 @@ function buildVisualDiffAndPreviewHtml(doc, oldHtml, newHtml, opts) {
 
         for (let i = 0; i < annotatedNewRefs.length; i++) {
             const it = annotatedNewRefs[i];
-            const cls = (it.status === 'updated' || it.status === 'merged') ? 'drm-vdiff-ref-merged' : '';
-            const badge = it.status === 'updated'
-                ? ' <span class="drm-vdiff-badge-ins">[अद्यतन]</span>'
-                : (it.status === 'merged' ? ' <span class="drm-vdiff-badge-ins">[एकीकृत]</span>' : '');
-            refsDiffHtml += '<li class="' + cls + '">' + it.html + badge + '</li>';
+            let cls = '';
+            let badge = '';
+            let extraAttrs = '';
+            if (it.status === 'shifted_up') {
+                cls = 'drm-vdiff-ref-shifted-item';
+                const escTip = _vpEscapeHtml(it.tooltip);
+                extraAttrs = ' title="' + escTip + '" data-old-num="' + _vpEscapeHtml(it.oldNum) + '" data-new-num="' + _vpEscapeHtml(it.newNum) + '"';
+                badge = ' <span class="drm-vdiff-badge-shifted drm-vdiff-ref-shifted" title="' + escTip + '" data-old-num="' + _vpEscapeHtml(it.oldNum) + '" data-new-num="' + _vpEscapeHtml(it.newNum) + '">^[' + _vpEscapeHtml(it.newNum) + ']</span>' +
+                    ' <small class="drm-vdiff-shift-note">(' + escTip + ')</small>' +
+                    (it.wasAlsoMerged ? ' <span class="drm-vdiff-badge-ins">[एकीकृत]</span>' : '');
+            } else if (it.status === 'updated' || it.status === 'merged') {
+                cls = 'drm-vdiff-ref-merged';
+                badge = it.status === 'updated'
+                    ? ' <span class="drm-vdiff-badge-ins">[अद्यतन]</span>'
+                    : ' <span class="drm-vdiff-badge-ins">[एकीकृत]</span>';
+            }
+            refsDiffHtml += '<li class="' + cls + '"' + extraAttrs + '>' + it.html + badge + '</li>';
         }
         if (annotatedNewRefs.length === 0) {
             refsDiffHtml += '<li style="list-style:none; color:#72777d;"><em>(कोई रेंडर सन्दर्भ नहीं)</em></li>';
@@ -4743,6 +6030,7 @@ function buildVisualDiffAndPreviewHtml(doc, oldHtml, newHtml, opts) {
 
     return '<div class="drm-vdiff-container">' +
         summaryBarHtml +
+        legendBarHtml +
         '<div class="drm-vdiff-diff-pane">' + blocksDiffHtml + refsDiffHtml + '</div>' +
         fullPreviewHtml +
         '</div>';
@@ -4775,24 +6063,39 @@ function wireVisualSubtabs(containerEl) {
 
 const VISUAL_PREVIEW_CSS =
     '.drm-vdiff-container { font-family:inherit; font-size:13px; color:#202122; }' +
-    '.drm-vdiff-stats { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; padding:6px 10px; background:#f8f9fa; border:1px solid #c8ccd1; border-radius:3px; margin-bottom:8px; font-size:12px; }' +
+    '.drm-vdiff-stats { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; padding:6px 10px; background:#f8f9fa; border:1px solid #c8ccd1; border-radius:3px; margin-bottom:6px; font-size:12px; }' +
+    '.drm-vdiff-shift-stat { color:#5b21b6; background:#f3e8ff; border:1px solid #7c3aed; border-radius:3px; padding:1px 6px; font-weight:bold; }' +
+    '.drm-vdiff-legend { display:flex; align-items:center; flex-wrap:wrap; gap:10px; padding:6px 10px; background:#fff; border:1px solid #eaecf0; border-radius:3px; margin-bottom:8px; font-size:11.5px; color:#54595d; }' +
+    '.drm-vdiff-legend-item { display:inline-flex; align-items:center; gap:4px; }' +
     '.drm-vdiff-subtabs { display:flex; gap:6px; }' +
     '.drm-vdiff-subtab-btn { padding:3px 10px !important; font-size:11px !important; cursor:pointer; }' +
     '.drm-vdiff-subtab-active { background:#3366cc !important; color:#fff !important; border-color:#3366cc !important; }' +
     '.drm-vdiff-section { margin-bottom:10px; border:1px solid #c8ccd1; border-radius:3px; overflow:hidden; }' +
     '.drm-vdiff-sec-title { background:#eaecf0; padding:5px 10px; font-weight:bold; font-size:12px; border-bottom:1px solid #c8ccd1; }' +
+    '.drm-vdiff-shift-subbar { background:#f3e8ff; color:#5b21b6; border-top:1px solid #d8b4fe; border-bottom:1px solid #d8b4fe; padding:4px 10px; font-size:11.5px; font-weight:bold; }' +
     '.drm-vdiff-table { width:100%; border-collapse:collapse; table-layout:fixed; word-wrap:break-word; font-size:12.5px; }' +
     '.drm-vdiff-table th { background:#f8f9fa; padding:5px 8px; border:1px solid #eaecf0; text-align:left; font-size:11.5px; }' +
     '.drm-vdiff-table td { padding:7px 9px; border:1px solid #eaecf0; vertical-align:top; line-height:1.5; }' +
     '.drm-vdiff-cell-old { background:#fff8f8; }' +
     '.drm-vdiff-cell-new { background:#f6fff8; }' +
     '.drm-vdiff-ref-mark { background:#fef6d8; padding:0 2px; border-radius:2px; font-weight:bold; }' +
+    '.drm-vdiff-inline-del, .drm-vdiff-legend-del { background:#ffeef0; color:#b32424; border:1px solid #d73a49; border-radius:3px; padding:0 4px; text-decoration:line-through; font-weight:bold; display:inline-block; }' +
+    '.drm-vdiff-inline-del sup, .drm-vdiff-inline-del a { text-decoration:line-through; color:#b32424; }' +
+    '.drm-vdiff-inline-add, .drm-vdiff-legend-add { background:#e6ffed; color:#14866d; border:1px solid #14866d; border-radius:3px; padding:0 4px; text-decoration:none; font-weight:bold; display:inline-block; }' +
+    '.drm-vdiff-inline-add sup, .drm-vdiff-inline-add a { color:#14866d; text-decoration:none; }' +
+    '.drm-vdiff-ref-shifted { background:#f3e8ff; color:#5b21b6; border:1.5px solid #7c3aed; border-radius:3px; padding:0 5px; font-weight:bold; font-size:0.86em; display:inline-block; vertical-align:super; line-height:1.25; box-shadow:0 1px 2px rgba(124, 58, 237, 0.14); }' +
+    '.drm-vdiff-legend-shifted { vertical-align:baseline; }' +
+    '.drm-vdiff-inline-shifted { cursor:help; }' +
+    '.drm-vdiff-inline-shift-orig { background:#faf5ff; color:#6b21a8; border:1px dashed #c084fc; border-radius:3px; padding:0 3px; }' +
     '.drm-vdiff-reflist { margin:0; padding-left:22px; }' +
     '.drm-vdiff-reflist li { margin-bottom:4px; padding:2px 4px; border-radius:2px; }' +
     '.drm-vdiff-ref-removed { background:#ffeef0; color:#8b0000; text-decoration:line-through; }' +
-    '.drm-vdiff-ref-merged { background:#e6ffed; }' +
+    '.drm-vdiff-ref-merged { background:#e6ffed; border-left:3px solid #14866d; }' +
+    '.drm-vdiff-ref-shifted-item { background:#f3e8ff; color:#5b21b6; border-left:4px solid #7c3aed; }' +
     '.drm-vdiff-badge-del { font-size:11px; color:#b32424; font-weight:bold; text-decoration:none; display:inline-block; }' +
     '.drm-vdiff-badge-ins { font-size:11px; color:#14866d; font-weight:bold; }' +
+    '.drm-vdiff-badge-shifted { font-size:11px; vertical-align:baseline; margin-left:3px; }' +
+    '.drm-vdiff-shift-note { font-size:11px; color:#6b21a8; }' +
     '.drm-vdiff-empty-note { padding:8px 10px; color:#54595d; background:#f8f9fa; border:1px solid #eaecf0; border-radius:3px; margin-bottom:8px; font-size:12px; }' +
     '.drm-vdiff-full-pane { border:1px solid #c8ccd1; border-radius:3px; background:#fff; }' +
     '.drm-vdiff-full-banner { padding:5px 10px; background:#eaf3ff; color:#202122; font-weight:bold; font-size:12px; border-bottom:1px solid #c8ccd1; }' +
@@ -5453,7 +6756,9 @@ function _openInPlaceQuickFixModal(targetDoc, env, client, pageName, pageTitleCl
                     currentAnalysis.revid
                 );
                 cachedVisualHtml = buildVisualDiffAndPreviewHtml(targetDoc, pair.oldHtml, pair.newHtml, {
-                    templateRemoved: currentAnalysis.templateRemoved
+                    templateRemoved: currentAnalysis.templateRemoved,
+                    oldWikitext: loadedWikitext,
+                    newWikitext: currentAnalysis.newWikitext
                 });
             } catch (visErr) {
                 diffWrap.textContent = 'यथादृश्य पूर्वावलोकन लोड करने में त्रुटि: ' + formatMwApiError(visErr);
@@ -5519,6 +6824,33 @@ function _openInPlaceQuickFixModal(targetDoc, env, client, pageName, pageTitleCl
         topBar.appendChild(sumDiv);
         topBar.appendChild(modeTabs);
         body.appendChild(topBar);
+
+        if (Array.isArray(analysis.details) && analysis.details.length > 0) {
+            const canonUpgrades = analysis.details.filter(function (d) { return d.canonicalUpgraded; }).length;
+            const enrichedAll = [];
+            for (let di = 0; di < analysis.details.length; di++) {
+                const ef = analysis.details[di].enrichedFields || [];
+                for (let ei = 0; ei < ef.length; ei++) {
+                    if (enrichedAll.indexOf(ef[ei]) === -1) enrichedAll.push(ef[ei]);
+                }
+            }
+            if (canonUpgrades > 0 || enrichedAll.length > 0) {
+                const metaInfo = targetDoc.createElement('div');
+                metaInfo.className = 'drm-quickfix-canonical-info';
+                metaInfo.style.fontSize = '11.5px';
+                metaInfo.style.color = '#5b21b6';
+                metaInfo.style.background = '#f3e8ff';
+                metaInfo.style.border = '1px solid #d8b4fe';
+                metaInfo.style.borderRadius = '3px';
+                metaInfo.style.padding = '4px 8px';
+                metaInfo.style.marginBottom = '8px';
+                const msgParts = [];
+                if (canonUpgrades > 0) msgParts.push('प्रामाणिक सन्दर्भ चयन: ' + canonUpgrades + ' समूह');
+                if (enrichedAll.length > 0) msgParts.push('समाहित मेटाडेटा: ' + enrichedAll.join(', '));
+                metaInfo.textContent = msgParts.join(' • ');
+                body.appendChild(metaInfo);
+            }
+        }
 
         const diffWrap = targetDoc.createElement('div');
         diffWrap.className = 'drm-quickfix-diff';
@@ -7005,8 +8337,34 @@ function initUnifiedDupRefUI(initialMode, env) {
         $j('#drm-sandbox-output').val(res.newWikitext);
         $j('#drm-sandbox-copy-btn').prop('disabled', !res.changed);
         if (res.changed) {
+            const extraNotes = [];
+            if (Array.isArray(res.details)) {
+                let upgradedCount = 0;
+                const enrichedList = [];
+                for (let di = 0; di < res.details.length; di++) {
+                    const dd = res.details[di];
+                    if (dd.canonicalUpgraded) upgradedCount++;
+                    if (Array.isArray(dd.enrichedFields)) {
+                        for (let ei = 0; ei < dd.enrichedFields.length; ei++) {
+                            if (enrichedList.indexOf(dd.enrichedFields[ei]) === -1) {
+                                enrichedList.push(dd.enrichedFields[ei]);
+                            }
+                        }
+                    }
+                }
+                if (upgradedCount > 0) {
+                    extraNotes.push('प्रामाणिक चयन: ' + upgradedCount);
+                }
+                if (enrichedList.length > 0) {
+                    extraNotes.push('समाहित मेटाडेटा: ' + enrichedList.join(', '));
+                }
+            }
+            const extraHtml = extraNotes.length > 0
+                ? ' | <span style="color:#5b21b6; font-size:12px;">' + esc(extraNotes.join(' • ')) + '</span>'
+                : '';
             $j('#drm-sandbox-stats').html(
                 '<span style="color:#14866d; font-weight:bold;">' + esc(buildFixShortNote(res)) + '</span>' +
+                extraHtml +
                 ' | <small>सारांश: <code>' + esc(buildFixEditSummary(res)) + '</code></small>'
             );
         } else {
@@ -7036,7 +8394,9 @@ function initUnifiedDupRefUI(initialMode, env) {
             const newPreviewWt = ensurePreviewRefList(runData.res.newWikitext);
             const pair = await client.parseVisualComparison('सैंडबॉक्स_परीक्षण', oldPreviewWt, newPreviewWt);
             const visHtml = buildVisualDiffAndPreviewHtml(doc, pair.oldHtml, pair.newHtml, {
-                templateRemoved: runData.res.templateRemoved
+                templateRemoved: runData.res.templateRemoved,
+                oldWikitext: runData.inputText,
+                newWikitext: runData.res.newWikitext
             });
             $content.html(visHtml);
             wireVisualSubtabs(doc.getElementById('drm-sandbox-visual-content'));
@@ -7155,6 +8515,12 @@ function initUnifiedDupRefUI(initialMode, env) {
                     : '<input type="checkbox" class="drm-cluster-chk" data-cluster-index="' + esc(cIdx) + '"' + (isChecked ? ' checked' : '') + ' style="margin-right:5px; cursor:pointer;" />';
                 const rpBadge = d.isRpCluster ? ' <span style="color:#3366cc; font-size:11px; font-weight:bold;">({{rp}})</span>' : '';
                 const ldrBadge = d.isLdrMatch ? ' <span style="color:#14866d; font-size:11px; font-weight:bold;">(LDR)</span>' : '';
+                const canonicalBadge = d.canonicalUpgraded
+                    ? ' <span class="drm-canonical-badge" style="color:#5b21b6; background:#f3e8ff; border:1px solid #c4b5fd; border-radius:2px; padding:0 4px; font-size:11px; font-weight:bold;" title="सबसे उचित और मानक सन्दर्भ को मुख्य चुना गया">(प्रामाणिक चयन)</span>'
+                    : '';
+                const enrichedBadge = (Array.isArray(d.enrichedFields) && d.enrichedFields.length > 0)
+                    ? ' <span class="drm-enriched-badge" style="color:#14866d; font-size:11px; font-weight:bold;" title="अन्य सन्दर्भ से सुरक्षित समाहित पैरामीटर">(+समाहित: ' + esc(d.enrichedFields.join(', ')) + ')</span>'
+                    : '';
                 const minSimVal = typeof d.minSimPct === 'number' ? d.minSimPct : null;
                 const effectiveMinSim = typeof res.minSimPct === 'number' ? res.minSimPct : state.currentMinSimPct;
                 const simWarnBadge = (effectiveMinSim === 0 && minSimVal !== null && minSimVal < 40)
@@ -7162,7 +8528,7 @@ function initUnifiedDupRefUI(initialMode, env) {
                     : '';
                 detailsHtml += '<li style="' + (isChecked ? '' : 'opacity:0.55; ') + 'margin-bottom:2px;"><label style="cursor:pointer;">' +
                     chkHtml + '<code>name="' + esc(d.refName) + '"</code> — ' + d.count + ' सन्दर्भ एकीकृत (' + esc(d.url) + ')' +
-                    rpBadge + ldrBadge + simWarnBadge + '</label></li>';
+                    rpBadge + ldrBadge + canonicalBadge + enrichedBadge + simWarnBadge + '</label></li>';
             }
             if (res.collapsedRepeatCount > 0) {
                 detailsHtml += '<li>' + res.collapsedRepeatCount + ' लगातार दोहराए गए नामित सन्दर्भ टैग हटाए गए</li>';
@@ -7285,7 +8651,9 @@ function initUnifiedDupRefUI(initialMode, env) {
             $scroll.html('<div style="padding:10px; color:#54595d;">यथादृश्य (Visual) अंतर एवं पूर्वावलोकन लोड हो रहा है...</div>');
             const pair = await client.parseVisualComparison(title, stored.origWikitext, stored.newWikitext, stored.revid);
             visDiffHtml = buildVisualDiffAndPreviewHtml(doc, pair.oldHtml, pair.newHtml, {
-                templateRemoved: stored.templateRemoved
+                templateRemoved: stored.templateRemoved,
+                oldWikitext: stored.origWikitext,
+                newWikitext: stored.newWikitext
             });
             stored.cachedVisualDiffHtml = visDiffHtml;
         }

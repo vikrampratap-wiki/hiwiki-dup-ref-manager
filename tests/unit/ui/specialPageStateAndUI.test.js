@@ -7,6 +7,7 @@ const { JSDOM } = require('jsdom');
 const { createSpecialPageState } = require('../../../src/ui/specialPageState');
 const { initUnifiedDupRefUI } = require('../../../src/ui/specialPageUI');
 const { bootstrapDupRefFixer } = require('../../../src/ui/bootstrap');
+const { buildVisualDiffAndPreviewHtml, VISUAL_PREVIEW_CSS } = require('../../../src/dom/visualPreview');
 
 function createMiniJQuery(doc) {
     function wrap(input) {
@@ -528,4 +529,119 @@ test('bootstrapDupRefFixer routes Special:BlankPage/DupRef, RefResolver, portlet
     await flushAsync();
     assert.ok(portlets2.some((p) => p.id === 'ca-dupref-fix-current'));
     assert.equal(dom2.window.document.querySelectorAll('.duplicate-references-table').length, 1);
+});
+
+test('v6.5 VisualPreview & SpecialPageUI: highlights shifted-up refs in purple with ^ badge, tooltip & legend while preserving red/green and canonical badges', async () => {
+    const visDom = new JSDOM('<!DOCTYPE html><html><body><div id="vis"></div></body></html>');
+    const visDoc = visDom.window.document;
+
+    // 5 refs initially: [1] SrcA, [2] SrcB, [3] SrcA (dup of [1] -> merges to [1]), [4] SrcC (-> shifts up to ^[3]), [5] SrcD (-> shifts up to ^[4])
+    const oldHtml = [
+        '<div class="mw-parser-output">',
+        '<p>पहला तथ्य<sup id="cite_ref-1" class="reference"><a href="#cite_note-1">[1]</a></sup> और दूसरा<sup id="cite_ref-2" class="reference"><a href="#cite_note-2">[2]</a></sup>।</p>',
+        '<p>दोहराया तथ्य<sup id="cite_ref-3" class="reference"><a href="#cite_note-3">[3]</a></sup>।</p>',
+        '<p>अन्य चौथा तथ्य<sup id="cite_ref-4" class="reference"><a href="#cite_note-4">[4]</a></sup> और पांचवा<sup id="cite_ref-5" class="reference"><a href="#cite_note-5">[5]</a></sup>।</p>',
+        '<ol class="references">',
+        '<li id="cite_note-1"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://a.example/1">स्रोत क</a></span></li>',
+        '<li id="cite_note-2"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://b.example/2">स्रोत ख</a></span></li>',
+        '<li id="cite_note-3"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://a.example/1">स्रोत क</a></span></li>',
+        '<li id="cite_note-4"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://c.example/4">स्रोत ग</a></span></li>',
+        '<li id="cite_note-5"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://d.example/5">स्रोत घ</a></span></li>',
+        '</ol>',
+        '</div>'
+    ].join('');
+
+    const newHtml = [
+        '<div class="mw-parser-output">',
+        '<p>पहला तथ्य<sup id="cite_ref-a_1-0" class="reference"><a href="#cite_note-a-1">[1]</a></sup> और दूसरा<sup id="cite_ref-2" class="reference"><a href="#cite_note-2">[2]</a></sup>।</p>',
+        '<p>दोहराया तथ्य<sup id="cite_ref-a_1-1" class="reference"><a href="#cite_note-a-1">[1]</a></sup>।</p>',
+        '<p>अन्य चौथा तथ्य<sup id="cite_ref-4" class="reference"><a href="#cite_note-4">[3]</a></sup> और पांचवा<sup id="cite_ref-5" class="reference"><a href="#cite_note-5">[4]</a></sup>।</p>',
+        '<ol class="references">',
+        '<li id="cite_note-a-1"><span class="mw-cite-backlink"><a>↑</a> <a>^</a></span> <span class="reference-text"><a href="https://a.example/1">स्रोत क</a></span></li>',
+        '<li id="cite_note-2"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://b.example/2">स्रोत ख</a></span></li>',
+        '<li id="cite_note-4"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://c.example/4">स्रोत ग</a></span></li>',
+        '<li id="cite_note-5"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://d.example/5">स्रोत घ</a></span></li>',
+        '</ol>',
+        '</div>'
+    ].join('');
+
+    const rendered = buildVisualDiffAndPreviewHtml(visDoc, oldHtml, newHtml, {});
+    const host = visDoc.getElementById('vis');
+    host.innerHTML = rendered;
+
+    // Legend explains purple + ^ and VISUAL_PREVIEW_CSS defines distinct purple styling
+    const legend = host.querySelector('.drm-vdiff-legend');
+    assert.ok(legend, 'Legend bar must be present');
+    assert.match(legend.textContent, /नीचे से ऊपर खिसका/);
+    assert.ok(VISUAL_PREVIEW_CSS.includes('.drm-vdiff-ref-shifted') && VISUAL_PREVIEW_CSS.includes('#f3e8ff') && VISUAL_PREVIEW_CSS.includes('#5b21b6'));
+
+    // Direct merge [3] -> [1] keeps red strikethrough + green in inline diff
+    const delInline = host.querySelector('.drm-vdiff-inline-del');
+    const addInline = host.querySelector('.drm-vdiff-inline-add');
+    assert.ok(delInline && delInline.textContent.includes('[3]'));
+    assert.ok(addInline && addInline.textContent.includes('[1]'));
+
+    // Shifted-up citations [4]->[3] and [5]->[4] are visible inline with purple class, ^ badge, and tooltip
+    const inlineShifts = Array.from(host.querySelectorAll('.drm-vdiff-inline-shifted'));
+    assert.equal(inlineShifts.length, 2);
+    assert.equal(inlineShifts[0].textContent, '^[3]');
+    assert.equal(inlineShifts[0].getAttribute('title'), 'नीचे से ऊपर खिसका: [4] → [3]');
+    assert.equal(inlineShifts[1].textContent, '^[4]');
+    assert.equal(inlineShifts[1].getAttribute('title'), 'नीचे से ऊपर खिसका: [5] → [4]');
+
+    // Shifted-up items in Section 2 reference list also show purple row + ^[num] badge + tooltip
+    const listShifts = Array.from(host.querySelectorAll('.drm-vdiff-ref-shifted-item'));
+    assert.equal(listShifts.length, 2);
+    assert.equal(listShifts[1].getAttribute('title'), 'नीचे से ऊपर खिसका: [5] → [4]');
+    assert.ok(listShifts[1].querySelector('.drm-vdiff-badge-shifted').textContent.includes('^[4]'));
+
+    // SpecialPageUI Fix Mode shows canonical upgrade & enriched field badges
+    const uiDom = new JSDOM('<!DOCTYPE html><html><body><h1 id="firstHeading"></h1><div id="mw-content-text"></div></body></html>', {
+        url: 'https://hi.wikipedia.org/wiki/Special:BlankPage/DupRef'
+    });
+    const uiDoc = uiDom.window.document;
+    const $ui = createMiniJQuery(uiDoc);
+    const uiMw = {
+        config: { get: (k) => (k === 'wgUserName' ? 'Vikram' : null) },
+        util: { addCSS() {}, getUrl: (t) => '/wiki/' + t, getParamValue: () => null },
+        html: { escape: (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') },
+        loader: { load() {} },
+        notify() {},
+        Api: function () {
+            return {
+                get() {
+                    return Promise.resolve({
+                        query: {
+                            pages: [{
+                                title: 'CanonicalUIPage',
+                                revisions: [{
+                                    revid: 300,
+                                    timestamp: '2026-11-29T00:00:00Z',
+                                    slots: {
+                                        main: {
+                                            content: [
+                                                'अ<ref>https://canon.example.org/p</ref>',
+                                                'ब<ref name="CanonRef">{{cite news|url=https://canon.example.org/p|title=मुख्य समाचार|author=राजीव शर्मा|publisher=पत्रिका}}</ref>',
+                                                'स<ref>{{cite web|url=https://canon.example.org/p|title=मुख्य समाचार|archive-url=https://web.archive.org/web/2025/https://canon.example.org/p|date=2025-01-01}}</ref>'
+                                            ].join(' ')
+                                        }
+                                    }
+                                }]
+                            }]
+                        }
+                    });
+                },
+                postWithToken: () => Promise.resolve({ edit: { result: 'Success' } })
+            };
+        }
+    };
+    initUnifiedDupRefUI('fix', { window: uiDom.window, document: uiDoc, mw: uiMw, jQuery: $ui });
+    $ui('#drm-input-a').val('CanonicalUIPage');
+    $ui('#drm-fix-op-mode').val('review');
+    $ui('#drm-fix-start-btn').trigger('click');
+    await flushAsync();
+
+    assert.ok(uiDoc.querySelector('.drm-canonical-badge'), 'Must display canonical selection badge in Fix Mode details');
+    assert.ok(uiDoc.querySelector('.drm-enriched-badge'), 'Must display metadata enrichment badge in Fix Mode details');
+    assert.match(uiDoc.querySelector('.drm-enriched-badge').textContent, /date.*archive-url/);
 });

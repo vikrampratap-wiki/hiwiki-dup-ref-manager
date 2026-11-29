@@ -4,7 +4,7 @@
 const { OPEN_TPL, CLOSE_TPL, TOOL_SUMMARY_TAG } = require('./constants');
 const { getIgnoredRanges, getLdrRanges, getRangeContaining } = require('./wikitextRanges');
 const { extractPrimaryTargetFromWikitext, canonicalClusterTargetKey, isCompositeCitationWikitext } = require('./urlAndIds');
-const { calculateSimilarityPct } = require('./similarity');
+const { calculateSimilarityPct, calculateTokenSimilarityPct } = require('./similarity');
 const {
     extractBalancedParamValue,
     extractDiffBreakdown,
@@ -12,7 +12,14 @@ const {
     isShorthandBackRef
 } = require('./differentiation');
 const { parseRefTokensSafely } = require('./refParser');
-const { removeDuplicateCitationsTemplate } = require('./templateOps');
+const {
+    removeDuplicateCitationsTemplate,
+    isStandardCitationTemplateName,
+    isMeaningfulUserRefName,
+    parseCitationTemplateStructure,
+    scoreCitationReferenceQuality,
+    enrichCanonicalCitationTemplate
+} = require('./templateOps');
 // @bundle-ignore-end
 
 function isValidRefName(name) {
@@ -170,51 +177,9 @@ function _buildConflictedNameSet(fullCandidateTokens) {
     return conflicted;
 }
 
-function _scoreRefQuality(refObj) {
-    const raw = String(refObj && refObj.content || '');
-    const uncommented = raw.replace(/<!--[\s\S]*?-->/g, ' ').trim();
-    let score = Math.min(uncommented.length, 5000);
-
-    if (/\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:cite[\s_a-z]*|citation|उद्धरण|सन्दर्भ|वेब\s+सन्दर्भ|पुस्तक\s+सन्दर्भ|समाचार\s+सन्दर्भ)(?=[|\s}])/i.test(uncommented)) {
-        score += 10000;
-    }
-    if (/\|\s*archive-?url\s*=\s*[^|}\s]+/i.test(uncommented) || /\{\{\s*webarchive\b/i.test(uncommented)) {
-        score += 1000;
-    }
-    const metaFields = [
-        /\|\s*title\s*=\s*[^|}\s]+/i,
-        /\|\s*(?:author\d*|last\d*)\s*=\s*[^|}\s]+/i,
-        /\|\s*(?:date|year)\s*=\s*[^|}\s]+/i,
-        /\|\s*(?:doi|isbn|pmid|pmc|jstor|arxiv)\s*=\s*[^|}\s]+/i,
-        /\|\s*(?:publisher|work|website|newspaper|journal)\s*=\s*[^|}\s]+/i
-    ];
-    for (let i = 0; i < metaFields.length; i++) {
-        if (metaFields[i].test(uncommented)) {
-            score += 100;
-        }
-    }
-    return score;
+function _scoreRefQuality(refObj, conflictedNamesSet) {
+    return scoreCitationReferenceQuality(refObj, { conflictedNamesSet: conflictedNamesSet });
 }
-
-const _SAFE_ENRICH_PARAMS = [
-    { key: 'title', aliases: ['title', 'trans-title'] },
-    { key: 'author', aliases: ['author', 'author1', 'last', 'last1', 'authors'] },
-    { key: 'first', aliases: ['first', 'first1'] },
-    { key: 'date', aliases: ['date', 'year', 'publication-date'] },
-    { key: 'archive-url', aliases: ['archive-url', 'archiveurl'] },
-    { key: 'archive-date', aliases: ['archive-date', 'archivedate'] },
-    { key: 'url-status', aliases: ['url-status', 'deadurl', 'dead-url'] },
-    { key: 'access-date', aliases: ['access-date', 'accessdate'] },
-    { key: 'doi', aliases: ['doi'] },
-    { key: 'isbn', aliases: ['isbn'] },
-    { key: 'pmid', aliases: ['pmid'] },
-    { key: 'pmc', aliases: ['pmc'] },
-    { key: 'jstor', aliases: ['jstor'] },
-    { key: 'arxiv', aliases: ['arxiv'] },
-    { key: 'language', aliases: ['language', 'lang'] },
-    { key: 'publisher', aliases: ['publisher'] },
-    { key: 'work', aliases: ['work', 'website', 'newspaper', 'journal', 'magazine'] }
-];
 
 function _isSingleTopLevelHarvOrCiteTemplate(content) {
     // Allow trailing {{Dead link}} / punctuation after one citation or harv* template
@@ -224,98 +189,24 @@ function _isSingleTopLevelHarvOrCiteTemplate(content) {
         .replace(/[.\s।,;]+$/, '')
         .trim();
     if (!cleaned.startsWith(OPEN_TPL) || !cleaned.endsWith(CLOSE_TPL)) return false;
-    if (!/^\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:cite[\s_a-z]*|citation|harv(?:nb|col|colnb|s|txt)?|उद्धरण|सन्दर्भ|वेब\s+सन्दर्भ|पुस्तक\s+सन्दर्भ|समाचार\s+सन्दर्भ)(?=[|\s}])/i.test(cleaned)) {
+    if (!/^\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:cite[\s_a-z0-9]*|citation|harv(?:nb|col|colnb|s|txt)?|उद्धरण|सन्दर्भ|संदर्भ|वेब\s+सन्दर्भ|वेब\s+संदर्भ|पुस्तक\s+सन्दर्भ|पुस्तक\s+संदर्भ|समाचार\s+सन्दर्भ|समाचार\s+संदर्भ|पत्रिका\s+सन्दर्भ|पत्रिका\s+संदर्भ)(?=[|\s}])/i.test(cleaned)) {
         return false;
     }
-    let depth = 0;
-    for (let i = 0; i < cleaned.length - 1; ) {
-        if (cleaned.startsWith(OPEN_TPL, i)) {
-            depth++;
-            i += 2;
-        } else if (cleaned.startsWith(CLOSE_TPL, i)) {
-            depth--;
-            i += 2;
-            if (depth === 0) {
-                return i === cleaned.length;
-            }
-        } else {
-            i++;
-        }
-    }
-    return false;
+    const parsed = parseCitationTemplateStructure(cleaned);
+    return parsed.found && parsed.balanced && parsed.isSingleTopLevel;
 }
 
 function _isSingleTopLevelCiteTemplate(content) {
-    const trimmed = String(content || '').trim();
-    if (!trimmed.startsWith(OPEN_TPL) || !trimmed.endsWith(CLOSE_TPL)) return false;
-    if (!/^\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:cite[\s_a-z]*|citation|उद्धरण|सन्दर्भ)(?=[|\s}])/i.test(trimmed)) {
-        return false;
-    }
-    let depth = 0;
-    for (let i = 0; i < trimmed.length - 1; ) {
-        if (trimmed.startsWith(OPEN_TPL, i)) {
-            depth++;
-            i += 2;
-        } else if (trimmed.startsWith(CLOSE_TPL, i)) {
-            depth--;
-            i += 2;
-            if (depth === 0) {
-                return i === trimmed.length;
-            }
-        } else {
-            i++;
-        }
-    }
-    return false;
+    const parsed = parseCitationTemplateStructure(content);
+    return parsed.found && parsed.balanced && parsed.isSingleTopLevel && (parsed.isStandardCite || isStandardCitationTemplateName(parsed.templateName));
+}
+
+function _enrichMasterTemplateContentWithMeta(masterContent, cluster, conflictedNamesSet) {
+    return enrichCanonicalCitationTemplate(masterContent, cluster, { conflictedNamesSet: conflictedNamesSet });
 }
 
 function _enrichMasterTemplateContent(masterContent, cluster) {
-    if (!Array.isArray(cluster) || cluster.length < 2 || !_isSingleTopLevelCiteTemplate(masterContent)) {
-        return masterContent;
-    }
-
-    const insertions = [];
-    for (let p = 0; p < _SAFE_ENRICH_PARAMS.length; p++) {
-        const spec = _SAFE_ENRICH_PARAMS[p];
-        const existingInMaster = extractBalancedParamValue(masterContent, spec.aliases);
-        if (existingInMaster.length > 0) continue;
-        if (spec.key === 'first' && extractBalancedParamValue(masterContent, ['author', 'author1', 'authors']).length > 0) {
-            continue;
-        }
-
-        for (let c = 0; c < cluster.length; c++) {
-            const donorContent = cluster[c].content;
-            if (!donorContent || !_isSingleTopLevelCiteTemplate(donorContent)) continue;
-            const donorVals = extractBalancedParamValue(donorContent, [spec.key]);
-            if (donorVals.length > 0 && donorVals[0]) {
-                insertions.push('|' + spec.key + '=' + donorVals[0]);
-                break;
-            }
-            let foundAliasVal = '';
-            for (let a = 0; a < spec.aliases.length; a++) {
-                const aliasVals = extractBalancedParamValue(donorContent, [spec.aliases[a]]);
-                if (aliasVals.length > 0 && aliasVals[0]) {
-                    foundAliasVal = '|' + spec.aliases[a] + '=' + aliasVals[0];
-                    break;
-                }
-            }
-            if (foundAliasVal) {
-                insertions.push(foundAliasVal);
-                break;
-            }
-        }
-    }
-
-    if (insertions.length === 0) {
-        return masterContent;
-    }
-
-    const trimmed = masterContent.trim();
-    const closeIdx = trimmed.lastIndexOf(CLOSE_TPL);
-    if (closeIdx === -1) return masterContent;
-
-    const beforeClose = trimmed.slice(0, closeIdx).replace(/\s+$/, '');
-    return beforeClose + insertions.join('') + CLOSE_TPL;
+    return _enrichMasterTemplateContentWithMeta(masterContent, cluster, null).content;
 }
 
 function _buildRTemplateRenameOps(wikitext, ignoredRanges, renamedOldNamesMap) {
@@ -539,6 +430,30 @@ function _getLazyIsSingleCiteOrHarv(refObj) {
     return refObj.isSingleCiteOrHarv;
 }
 
+function _getLazyTplStruct(refObj) {
+    if (refObj._tplStruct === undefined) {
+        refObj._tplStruct = parseCitationTemplateStructure(refObj.content);
+    }
+    return refObj._tplStruct;
+}
+
+function _meetsSimilarityWithReorderedTemplateSupport(baseRef, candRef, requiredSim) {
+    if (requiredSim <= 0) return true;
+    const charSim = calculateSimilarityPct(baseRef.normContent, candRef.normContent, requiredSim);
+    if (charSim >= requiredSim) return true;
+
+    const bTpl = _getLazyTplStruct(baseRef);
+    const cTpl = _getLazyTplStruct(candRef);
+    if (bTpl.found && bTpl.balanced && bTpl.isStandardCite && cTpl.found && cTpl.balanced && cTpl.isStandardCite) {
+        const bt = (bTpl.params.title || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        const ct = (cTpl.params.title || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (bt && ct && bt === ct) {
+            return calculateTokenSimilarityPct(baseRef.normContent, candRef.normContent) >= requiredSim;
+        }
+    }
+    return false;
+}
+
 function _areRefsCompatibleForClustering(baseRef, candRef, criteria, minSim, useRpTemplate) {
     if (baseRef.group !== candRef.group) return { match: false, rpNeeded: false };
 
@@ -573,7 +488,7 @@ function _areRefsCompatibleForClustering(baseRef, candRef, criteria, minSim, use
         const exactDiff = (baseRef.diffKey === candRef.diffKey);
         if (exactDiff) {
             const requiredSim = baseRef.isGenericRoot ? Math.max(minSim, 80) : minSim;
-            if (requiredSim <= 0 || calculateSimilarityPct(baseRef.normContent, candRef.normContent, requiredSim) >= requiredSim) {
+            if (_meetsSimilarityWithReorderedTemplateSupport(baseRef, candRef, requiredSim)) {
                 return { match: true, rpNeeded: false };
             }
             return { match: false, rpNeeded: false };
@@ -877,32 +792,66 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
         const ldrAnchor = clusterObj.ldrAnchor;
         const isSelected = !selectedSet || selectedSet.has(c);
 
-        // 2-pass canonical name selection: prefer LDR anchor, else valid non-integer non-conflicted name, else generate
+        // Select highest-quality canonical reference in the cluster first (tie-break: earliest)
+        let bestRef = cluster[0];
+        let bestScore = _scoreRefQuality(bestRef, conflictedNamesSet);
+        for (let b = 1; b < cluster.length; b++) {
+            const candScore = _scoreRefQuality(cluster[b], conflictedNamesSet);
+            if (candScore > bestScore) {
+                bestRef = cluster[b];
+                bestScore = candScore;
+            }
+        }
+
+        // Multi-pass canonical name selection:
+        // 1) LDR anchor -> 2) bestRef's meaningful non-conflicted name -> 3) cluster meaningful name
+        // -> 4) bestRef/cluster valid non-integer auto-name -> 5) generated target slug
         let chosenName = ldrAnchor ? ldrAnchor.name : '';
+        const isUsableClusterName = function (candName) {
+            return isValidRefName(candName) && !conflictedNamesSet.has(clusterGroup + '::' + candName);
+        };
+        if (!chosenName && isUsableClusterName(bestRef.name) && isMeaningfulUserRefName(bestRef.name)) {
+            chosenName = bestRef.name;
+        }
         if (!chosenName) {
             for (let m = 0; m < cluster.length; m++) {
-                const candName = cluster[m].name;
-                if (isValidRefName(candName) && !conflictedNamesSet.has(clusterGroup + '::' + candName)) {
-                    chosenName = candName;
+                if (isUsableClusterName(cluster[m].name) && isMeaningfulUserRefName(cluster[m].name)) {
+                    chosenName = cluster[m].name;
+                    break;
+                }
+            }
+        }
+        if (!chosenName && isUsableClusterName(bestRef.name)) {
+            chosenName = bestRef.name;
+        }
+        if (!chosenName) {
+            for (let m = 0; m < cluster.length; m++) {
+                if (isUsableClusterName(cluster[m].name)) {
+                    chosenName = cluster[m].name;
                     break;
                 }
             }
         }
         if (!chosenName) {
-            chosenName = generateRefNameFromTarget(cluster[0].targetKey, usedNamesExact, nameCounter);
+            chosenName = generateRefNameFromTarget(bestRef.targetKey || cluster[0].targetKey, usedNamesExact, nameCounter);
         }
 
+        const enrichRes = ldrAnchor
+            ? { content: '', enrichedFields: [] }
+            : _enrichMasterTemplateContentWithMeta(bestRef.content, cluster, conflictedNamesSet);
         const clusterMinSim = _computeClusterMinSimPct(cluster);
 
         detailsList.push({
             clusterIndex: c,
             selected: isSelected,
             refName: chosenName,
-            url: cluster[0].primaryUrl || cluster[0].targetKey || '(समान पाठ सन्दर्भ)',
+            url: bestRef.primaryUrl || cluster[0].primaryUrl || bestRef.targetKey || cluster[0].targetKey || '(समान पाठ सन्दर्भ)',
             count: ldrAnchor ? (cluster.length + 1) : cluster.length,
             minSimPct: clusterMinSim,
             isRpCluster: clusterObj.isRpCluster,
-            isLdrMatch: Boolean(ldrAnchor)
+            isLdrMatch: Boolean(ldrAnchor),
+            canonicalUpgraded: !ldrAnchor && bestRef !== cluster[0],
+            enrichedFields: enrichRes.enrichedFields.slice()
         });
 
         if (!isSelected) {
@@ -947,17 +896,7 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
             continue;
         }
 
-        let bestRef = cluster[0];
-        let bestScore = _scoreRefQuality(bestRef);
-        for (let b = 1; b < cluster.length; b++) {
-            const candScore = _scoreRefQuality(cluster[b]);
-            if (candScore > bestScore) {
-                bestRef = cluster[b];
-                bestScore = candScore;
-            }
-        }
-
-        let masterContent = _enrichMasterTemplateContent(bestRef.content, cluster);
+        let masterContent = enrichRes.content;
         if (clusterObj.isRpCluster) {
             masterContent = stripPageLocatorsForRp(masterContent);
         }

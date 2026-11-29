@@ -4,12 +4,15 @@
 const {
     OPEN_TPL,
     CLOSE_TPL,
+    OPEN_LINK,
+    CLOSE_LINK,
     HINDI_MONTHS,
     REF_HEADINGS_LIST,
     MAINTENANCE_TEMPLATE_ALIASES,
     TOOL_SUMMARY_TAG
 } = require('./constants');
 const { getIgnoredRanges, getRangeContaining, isIndexInRanges } = require('./wikitextRanges');
+const { isbn10To13 } = require('./urlAndIds');
 // @bundle-ignore-end
 
 function _escapeRegexChars(str) {
@@ -250,6 +253,845 @@ function buildTagEditSummary(duplicateInfo) {
     return 'द्विरुक्त सन्दर्भ चिह्नित: ' + tplText + ' जोड़ा' + TOOL_SUMMARY_TAG;
 }
 
+const _TPL_STANDARD_CITE_NAMES = new Set([
+    'cite web',
+    'cite news',
+    'cite book',
+    'cite journal',
+    'cite magazine',
+    'cite encyclopedia',
+    'cite press release',
+    'cite report',
+    'cite conference',
+    'cite thesis',
+    'cite av media',
+    'cite podcast',
+    'cite interview',
+    'cite episode',
+    'citation',
+    'समाचार सन्दर्भ',
+    'वेब सन्दर्भ',
+    'पुस्तक सन्दर्भ',
+    'पत्रिका सन्दर्भ',
+    'सन्दर्भ',
+    'उद्धरण',
+    'समाचार संदर्भ',
+    'वेब संदर्भ',
+    'पुस्तक संदर्भ',
+    'पत्रिका संदर्भ'
+]);
+
+const _TPL_AUTO_NAME_RE = /^(?::\d+|\d+|(?:ref|auto|cite|source|सन्दर्भ|संदर्भ)[_-]?\d+)$/i;
+
+const _TPL_DEPRECATED_KEYS = new Set([
+    'deadurl', 'dead-url', 'dead_url',
+    'accessdate', 'access_date',
+    'archiveurl', 'archive_url',
+    'archivedate', 'archive_date',
+    'airdate', 'air_date'
+]);
+
+const _TPL_PARAM_ALIASES = {
+    accessdate: 'access-date',
+    access_date: 'access-date',
+    'पहुँच-तिथि': 'access-date',
+    'पहुंच-तिथि': 'access-date',
+    'अभिगमन तिथि': 'access-date',
+    archiveurl: 'archive-url',
+    archive_url: 'archive-url',
+    'संग्रह-यूआरएल': 'archive-url',
+    archivedate: 'archive-date',
+    archive_date: 'archive-date',
+    'संग्रह-तिथि': 'archive-date',
+    airdate: 'air-date',
+    air_date: 'air-date',
+    deadurl: 'url-status',
+    'dead-url': 'url-status',
+    dead_url: 'url-status',
+    'शीर्षक': 'title',
+    'यूआरएल': 'url',
+    'तिथि': 'date',
+    'दिनांक': 'date',
+    'वर्ष': 'year',
+    'लेखक': 'author',
+    'प्रकाशक': 'publisher',
+    'वेबसाइट': 'website',
+    'पत्रिका': 'journal',
+    'समाचारपत्र': 'newspaper',
+    'पृष्ठ': 'pages',
+    'पृ': 'pages',
+    'भाषा': 'language',
+    'आईएसबीएन': 'isbn',
+    'डीओआई': 'doi',
+    'आईएसएसएन': 'issn',
+    'उद्धरण': 'quote',
+    'पुस्तक': 'book'
+};
+
+const _TPL_VENUE_KEYS = ['website', 'work', 'newspaper', 'journal', 'magazine'];
+const _TPL_AUTHOR_KEYS = ['author', 'last', 'first', 'author1', 'last1', 'first1', 'authors', 'editor', 'editor1'];
+const _TPL_ENRICH_KEYS = [
+    'title',
+    'url',
+    'date',
+    'year',
+    'website',
+    'work',
+    'newspaper',
+    'journal',
+    'magazine',
+    'publisher',
+    'language',
+    'volume',
+    'issue',
+    'pages',
+    'page',
+    'edition',
+    'chapter',
+    'doi',
+    'isbn',
+    'issn',
+    'archive-url',
+    'archive-date',
+    'url-status',
+    'access-date',
+    'pmid',
+    'pmc',
+    'jstor',
+    'bibcode',
+    'arxiv',
+    'oclc',
+    'quote',
+    'trans-title'
+];
+
+function isStandardCitationTemplateName(rawName) {
+    const norm = normalizeTemplateName(rawName);
+    if (!norm) return false;
+    return _TPL_STANDARD_CITE_NAMES.has(norm) || /^cite\s+[a-z0-9]/i.test(norm);
+}
+
+function isMeaningfulUserRefName(name) {
+    if (typeof name !== 'string') return false;
+    const trimmed = name.trim();
+    return trimmed.length > 0 && !_TPL_AUTO_NAME_RE.test(trimmed);
+}
+
+function canonicalizeCitationParamKey(rawKey) {
+    const cleanLower = String(rawKey || '').trim().toLowerCase();
+    if (!cleanLower) return '';
+    if (Object.prototype.hasOwnProperty.call(_TPL_PARAM_ALIASES, cleanLower)) {
+        return _TPL_PARAM_ALIASES[cleanLower];
+    }
+    const dashed = cleanLower.replace(/[\s_]+/g, '-');
+    if (Object.prototype.hasOwnProperty.call(_TPL_PARAM_ALIASES, dashed)) {
+        return _TPL_PARAM_ALIASES[dashed];
+    }
+    return dashed;
+}
+
+function _tplHasBalancedMarkup(str) {
+    const s = String(str || '');
+    const ignored = getIgnoredRanges(s);
+    let tplDepth = 0;
+    let linkDepth = 0;
+    let i = 0;
+    while (i < s.length) {
+        const ign = getRangeContaining(i, ignored);
+        if (ign) {
+            i = ign.end;
+            continue;
+        }
+        if (s.startsWith(OPEN_TPL, i)) {
+            tplDepth++;
+            i += 2;
+            continue;
+        }
+        if (s.startsWith(CLOSE_TPL, i)) {
+            if (tplDepth === 0) return false;
+            tplDepth--;
+            i += 2;
+            continue;
+        }
+        if (s.startsWith(OPEN_LINK, i)) {
+            linkDepth++;
+            i += 2;
+            continue;
+        }
+        if (s.startsWith(CLOSE_LINK, i)) {
+            if (linkDepth === 0) return false;
+            linkDepth--;
+            i += 2;
+            continue;
+        }
+        i++;
+    }
+    return tplDepth === 0 && linkDepth === 0;
+}
+
+function _tplIsValidHttpUrl(val) {
+    return /^https?:\/\/[^\s<>"'\[\]{}]+$/i.test(String(val || '').trim());
+}
+
+function _tplIsValidDoi(val) {
+    const cleaned = String(val || '').trim().replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '').replace(/^doi:/i, '').trim();
+    return /^10\.\d{4,9}\/[^\s<>"'\[\]{}]+$/i.test(cleaned);
+}
+
+function _tplIsValidIsbn(val) {
+    const clean = String(val || '').replace(/[\u0966-\u096F]/g, function (c) {
+        return String(c.charCodeAt(0) - 0x0966);
+    }).replace(/[^0-9Xx]/g, '').toUpperCase();
+    if (clean.length === 10) {
+        return isbn10To13(clean) !== '';
+    }
+    if (clean.length === 13 && /^(978|979)\d{10}$/.test(clean)) {
+        let sum = 0;
+        for (let i = 0; i < 12; i++) {
+            sum += parseInt(clean.charAt(i), 10) * (i % 2 === 0 ? 1 : 3);
+        }
+        const check = (10 - (sum % 10)) % 10;
+        return check === parseInt(clean.charAt(12), 10);
+    }
+    return false;
+}
+
+function _tplIsValidIssn(val) {
+    const clean = String(val || '').replace(/[\u0966-\u096F]/g, function (c) {
+        return String(c.charCodeAt(0) - 0x0966);
+    }).replace(/[^0-9Xx]/g, '').toUpperCase();
+    if (clean.length !== 8 || !/^\d{7}[0-9X]$/.test(clean)) return false;
+    let sum = 0;
+    for (let i = 0; i < 8; i++) {
+        const d = clean.charAt(i) === 'X' ? 10 : parseInt(clean.charAt(i), 10);
+        sum += d * (8 - i);
+    }
+    return sum % 11 === 0;
+}
+
+function _tplIsGenericPlaceholderTitle(titleVal, urlVal) {
+    const t = String(titleVal || '').trim().toLowerCase();
+    if (!t) return true;
+    if (/^(?:untitled|home|homepage|index|welcome|404|403|error|not found|access denied|redirecting|loading|वेब सन्दर्भ|सन्दर्भ)$/.test(t)) {
+        return true;
+    }
+    if (/^https?:\/\/\S+$/i.test(t)) return true;
+    if (urlVal) {
+        const uHostMatch = String(urlVal).toLowerCase().match(/^https?:\/\/(?:www\.)?([^/?#]+)/);
+        if (uHostMatch) {
+            const host = uHostMatch[1];
+            if (t === host || t === 'www.' + host || t === host + ' वेब सन्दर्भ') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function _tplIsTrailingDecorOnly(str) {
+    const rem = String(str || '')
+        .replace(/<!--[\s\S]*?-->/g, ' ')
+        .replace(/\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:dead[_ ]?link|मृत[_ ]?कड़ी|full[_ ]?citation[_ ]?needed|clarify|fv)(?:\|[^}]*)?\}\}/gi, ' ')
+        .replace(/[.\s।,;:\u0964]+/g, '')
+        .trim();
+    return rem === '';
+}
+
+function parseCitationTemplateStructure(content) {
+    const raw = String(content || '');
+    const ignored = getIgnoredRanges(raw);
+    const out = {
+        found: false,
+        balanced: true,
+        isSingleTopLevel: false,
+        isStandardCite: false,
+        isOtherTemplate: false,
+        templateName: '',
+        templateStart: -1,
+        templateEnd: -1,
+        trailingText: '',
+        rawParams: [],
+        params: Object.create(null),
+        populatedKeys: new Set(),
+        emptySlots: Object.create(null),
+        syntaxIssues: {
+            unbalancedBraces: false,
+            unbalancedLinks: false,
+            strayPipes: 0,
+            emptyAssignParams: 0,
+            deprecatedCount: 0
+        }
+    };
+
+    let tplDepth = 0;
+    let linkDepth = 0;
+    let topTplStart = -1;
+    let topTplEnd = -1;
+    let topTplCount = 0;
+    let hasPrefixText = false;
+    let segments = [];
+    let curSegStart = -1;
+
+    let i = 0;
+    while (i < raw.length) {
+        const ign = getRangeContaining(i, ignored);
+        if (ign) {
+            if (tplDepth === 0 && !/\s/.test(raw.slice(i, ign.end))) {
+                // HTML comments at top level are harmless; <nowiki> counts as content
+                if (!raw.startsWith('<!--', i)) {
+                    hasPrefixText = true;
+                }
+            }
+            i = ign.end;
+            continue;
+        }
+        if (raw.startsWith(OPEN_TPL, i)) {
+            if (tplDepth === 0) {
+                topTplCount++;
+                if (topTplCount === 1) {
+                    topTplStart = i;
+                    curSegStart = i + 2;
+                    segments = [];
+                }
+            }
+            tplDepth++;
+            i += 2;
+            continue;
+        }
+        if (raw.startsWith(CLOSE_TPL, i)) {
+            if (tplDepth === 0) {
+                out.syntaxIssues.unbalancedBraces = true;
+            } else {
+                tplDepth--;
+                if (tplDepth === 0 && topTplCount === 1) {
+                    segments.push({ start: curSegStart, end: i });
+                    topTplEnd = i + 2;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if (raw.startsWith(OPEN_LINK, i)) {
+            linkDepth++;
+            if (tplDepth === 0 && topTplCount === 0) {
+                hasPrefixText = true;
+            }
+            i += 2;
+            continue;
+        }
+        if (raw.startsWith(CLOSE_LINK, i)) {
+            if (linkDepth === 0) {
+                out.syntaxIssues.unbalancedLinks = true;
+            } else {
+                linkDepth--;
+            }
+            i += 2;
+            continue;
+        }
+        if (raw.charAt(i) === '|' && tplDepth === 1 && linkDepth === 0 && topTplCount === 1) {
+            segments.push({ start: curSegStart, end: i });
+            curSegStart = i + 1;
+        } else if (tplDepth === 0 && topTplCount === 0 && !/\s/.test(raw.charAt(i))) {
+            hasPrefixText = true;
+        }
+        i++;
+    }
+
+    if (tplDepth !== 0) out.syntaxIssues.unbalancedBraces = true;
+    if (linkDepth !== 0) out.syntaxIssues.unbalancedLinks = true;
+    out.balanced = !out.syntaxIssues.unbalancedBraces && !out.syntaxIssues.unbalancedLinks;
+
+    if (topTplStart !== -1 && topTplEnd !== -1 && !hasPrefixText) {
+        out.found = true;
+        out.templateStart = topTplStart;
+        out.templateEnd = topTplEnd;
+        out.trailingText = raw.slice(topTplEnd);
+        out.isSingleTopLevel = _tplIsTrailingDecorOnly(out.trailingText);
+
+        if (segments.length > 0) {
+            out.templateName = raw.slice(segments[0].start, segments[0].end).replace(/<!--[\s\S]*?-->/g, '').trim();
+        }
+        out.isStandardCite = isStandardCitationTemplateName(out.templateName);
+        out.isOtherTemplate = Boolean(out.templateName) && !out.isStandardCite;
+
+        for (let s = 1; s < segments.length; s++) {
+            const segStart = segments[s].start;
+            const segEnd = segments[s].end;
+            const segText = raw.slice(segStart, segEnd);
+            // Find first top-level '=' outside nested braces/links/comments
+            const segIgn = getIgnoredRanges(segText);
+            let eqPos = -1;
+            let sTplD = 0;
+            let sLinkD = 0;
+            let k = 0;
+            while (k < segText.length) {
+                const ki = getRangeContaining(k, segIgn);
+                if (ki) {
+                    k = ki.end;
+                    continue;
+                }
+                if (segText.startsWith(OPEN_TPL, k)) { sTplD++; k += 2; continue; }
+                if (segText.startsWith(CLOSE_TPL, k)) { if (sTplD > 0) sTplD--; k += 2; continue; }
+                if (segText.startsWith(OPEN_LINK, k)) { sLinkD++; k += 2; continue; }
+                if (segText.startsWith(CLOSE_LINK, k)) { if (sLinkD > 0) sLinkD--; k += 2; continue; }
+                if (segText.charAt(k) === '=' && sTplD === 0 && sLinkD === 0) {
+                    eqPos = k;
+                    break;
+                }
+                k++;
+            }
+
+            if (eqPos === -1) {
+                const strippedSeg = segText.replace(/<!--[\s\S]*?-->/g, '').trim();
+                if (!strippedSeg) {
+                    // Empty pipe (|| or trailing |}}) — count stray pipes when not a lone trailing whitespace pipe before }}
+                    if (s < segments.length - 1 || segText === '') {
+                        out.syntaxIssues.strayPipes++;
+                    }
+                }
+                continue;
+            }
+
+            const rawKey = segText.slice(0, eqPos).replace(/<!--[\s\S]*?-->/g, '').trim();
+            if (!rawKey) {
+                out.syntaxIssues.strayPipes++;
+                continue;
+            }
+            const rawKeyLower = rawKey.toLowerCase();
+            if (_TPL_DEPRECATED_KEYS.has(rawKeyLower) || _TPL_DEPRECATED_KEYS.has(rawKeyLower.replace(/\s+/g, '-'))) {
+                out.syntaxIssues.deprecatedCount++;
+            }
+            const canonKey = canonicalizeCitationParamKey(rawKey);
+            const rawVal = segText.slice(eqPos + 1);
+            const valTrim = rawVal.trim();
+
+            out.rawParams.push({
+                rawKey: rawKey,
+                canonicalKey: canonKey,
+                value: valTrim,
+                valStart: segStart + eqPos + 1,
+                valEnd: segEnd,
+                isEmpty: valTrim === ''
+            });
+
+            if (valTrim) {
+                if (!Object.prototype.hasOwnProperty.call(out.params, canonKey)) {
+                    out.params[canonKey] = valTrim;
+                }
+                out.populatedKeys.add(canonKey);
+            } else {
+                out.syntaxIssues.emptyAssignParams++;
+                if (!Object.prototype.hasOwnProperty.call(out.emptySlots, canonKey)) {
+                    out.emptySlots[canonKey] = {
+                        valStart: segStart + eqPos + 1,
+                        valEnd: segEnd
+                    };
+                }
+            }
+        }
+    }
+
+    return out;
+}
+
+function inspectRefOpeningTagHealth(fullRaw) {
+    const raw = String(fullRaw || '');
+    const res = {
+        hasUnquotedAttr: false,
+        hasStraySlashOrGarbage: false
+    };
+    if (!raw.startsWith('<')) return res;
+
+    let i = 0;
+    let inQuote = '';
+    let openEnd = -1;
+    while (i < raw.length) {
+        const ch = raw.charAt(i);
+        if (inQuote) {
+            if (ch === inQuote) inQuote = '';
+            i++;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            inQuote = ch;
+            i++;
+            continue;
+        }
+        if (ch === '>') {
+            openEnd = i;
+            break;
+        }
+        i++;
+    }
+    if (inQuote) {
+        res.hasStraySlashOrGarbage = true;
+        return res;
+    }
+    if (openEnd === -1) return res;
+
+    let attrBody = raw.slice(0, openEnd).replace(/^<ref\b/i, '').trim();
+    if (attrBody.endsWith('/')) {
+        attrBody = attrBody.slice(0, -1).trim();
+    }
+    if (!attrBody) return res;
+
+    // Check outside quotes for unquoted attributes or stray slashes inside opening tag
+    let p = 0;
+    let q = '';
+    let prevTokenEnd = 0;
+    while (p < attrBody.length) {
+        const c = attrBody.charAt(p);
+        if (q) {
+            if (c === q) q = '';
+            p++;
+            continue;
+        }
+        if (c === '"' || c === "'") {
+            q = c;
+            p++;
+            continue;
+        }
+        if (c === '/') {
+            res.hasStraySlashOrGarbage = true;
+        }
+        if (c === '=') {
+            let afterEq = p + 1;
+            while (afterEq < attrBody.length && /\s/.test(attrBody.charAt(afterEq))) afterEq++;
+            if (afterEq < attrBody.length && attrBody.charAt(afterEq) !== '"' && attrBody.charAt(afterEq) !== "'") {
+                res.hasUnquotedAttr = true;
+            }
+            prevTokenEnd = afterEq;
+        } else if (!/[\sA-Za-z0-9_.:=-]/.test(c)) {
+            res.hasStraySlashOrGarbage = true;
+        } else if (/\s/.test(c) && p === prevTokenEnd) {
+            prevTokenEnd = p;
+        }
+        p++;
+    }
+    return res;
+}
+
+function scoreCitationReferenceQuality(refObj, options) {
+    const opts = options || {};
+    const conflictedNamesSet = opts.conflictedNamesSet instanceof Set ? opts.conflictedNamesSet : null;
+    const raw = String((refObj && refObj.content) || '');
+    const uncommented = raw.replace(/<!--[\s\S]*?-->/g, ' ').trim();
+    const tpl = parseCitationTemplateStructure(raw);
+    const hasWebarchive = /\{\{\s*webarchive\b/i.test(uncommented);
+    const tagHealth = inspectRefOpeningTagHealth(refObj && refObj.fullRaw);
+
+    let score = 0;
+
+    // 1. Format hierarchy: standard citation template > other template > titled link > prose > bare URL
+    if (tpl.found && tpl.isStandardCite) {
+        score += 20000;
+    } else if (tpl.found && tpl.isOtherTemplate) {
+        score += 8000;
+    } else if (/\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:cite[\s_a-z0-9]*|citation|उद्धरण|सन्दर्भ|संदर्भ|वेब\s+सन्दर्भ|पुस्तक\s+सन्दर्भ|समाचार\s+सन्दर्भ|पत्रिका\s+सन्दर्भ)/i.test(uncommented)) {
+        // Broken standard template that didn't close cleanly
+        score += 12000;
+    } else if (/^\[https?:\/\/\S+\s+[^\]]+\]$/.test(uncommented)) {
+        score += 2000;
+    } else if (/^https?:\/\/\S+$/i.test(uncommented) || /^\[https?:\/\/\S+\]$/i.test(uncommented)) {
+        score += 100;
+    } else {
+        score += 1000;
+    }
+
+    // 2. Heavy syntax cleanliness penalties
+    if (!tpl.balanced || tpl.syntaxIssues.unbalancedBraces || tpl.syntaxIssues.unbalancedLinks) {
+        score -= 15000;
+    }
+    if (tpl.syntaxIssues.strayPipes > 0) {
+        score -= 1500 * tpl.syntaxIssues.strayPipes;
+    }
+    if (tpl.syntaxIssues.emptyAssignParams > 0) {
+        score -= 20 * tpl.syntaxIssues.emptyAssignParams;
+    }
+    if (tpl.syntaxIssues.deprecatedCount > 0) {
+        score -= 25 * tpl.syntaxIssues.deprecatedCount;
+    }
+    if (tagHealth.hasStraySlashOrGarbage) {
+        score -= 1500;
+    } else if (tagHealth.hasUnquotedAttr) {
+        score -= 150;
+    }
+
+    // 3. Valid structured metadata richness inside template
+    const params = tpl.params;
+    const urlVal = params.url || '';
+    if (urlVal) {
+        score += _tplIsValidHttpUrl(urlVal) ? 300 : -800;
+    }
+
+    const titleVal = params.title || '';
+    if (titleVal && _tplHasBalancedMarkup(titleVal)) {
+        score += _tplIsGenericPlaceholderTitle(titleVal, urlVal) ? 20 : 350;
+    }
+
+    let hasAuthor = false;
+    for (let a = 0; a < _TPL_AUTHOR_KEYS.length; a++) {
+        if (params[_TPL_AUTHOR_KEYS[a]]) {
+            hasAuthor = true;
+            break;
+        }
+    }
+    if (hasAuthor) {
+        score += 250;
+        if (params.last && params.first) {
+            score += 60;
+        }
+    }
+
+    if (params.date || params.year) {
+        score += 250;
+        if (params.date && !/^\d{4}$/.test(params.date.trim())) {
+            score += 40;
+        }
+    }
+
+    let hasVenue = Boolean(params.publisher);
+    for (let v = 0; v < _TPL_VENUE_KEYS.length; v++) {
+        if (params[_TPL_VENUE_KEYS[v]]) {
+            hasVenue = true;
+            break;
+        }
+    }
+    if (hasVenue) {
+        score += 220;
+    }
+
+    const archUrl = params['archive-url'] || '';
+    if (archUrl) {
+        score += _tplIsValidHttpUrl(archUrl) ? 320 : -800;
+    } else if (hasWebarchive) {
+        score += 320;
+    }
+    if (params['archive-date']) score += 150;
+    if (params['url-status']) score += 100;
+    if (params['access-date']) score += 150;
+
+    if (params.doi) {
+        score += _tplIsValidDoi(params.doi) ? 260 : -800;
+    }
+    if (params.isbn) {
+        score += _tplIsValidIsbn(params.isbn) ? 260 : -800;
+    }
+    if (params.issn) {
+        score += _tplIsValidIssn(params.issn) ? 260 : -800;
+    }
+
+    const otherIdKeys = ['pmid', 'pmc', 'jstor', 'bibcode', 'arxiv', 'oclc'];
+    for (let oi = 0; oi < otherIdKeys.length; oi++) {
+        if (params[otherIdKeys[oi]]) score += 240;
+    }
+
+    const suppKeys = ['language', 'pages', 'page', 'volume', 'issue', 'edition', 'chapter', 'quote', 'trans-title'];
+    for (let sk = 0; sk < suppKeys.length; sk++) {
+        if (params[suppKeys[sk]]) score += 90;
+    }
+
+    // 4. Meaningful non-conflicted user-authored ref name bonus
+    const refName = (refObj && refObj.name) || '';
+    const refGroup = (refObj && refObj.group) || '';
+    const nameKey = refGroup + '::' + refName;
+    if (refName && isMeaningfulUserRefName(refName) && (!conflictedNamesSet || !conflictedNamesSet.has(nameKey))) {
+        score += 180;
+    }
+
+    // 5. Gentle length tie-breaker capped low so junk/noise never overrides clean citations
+    score += Math.floor(Math.min(uncommented.length, 300) / 10);
+    return score;
+}
+
+function _tplValidateEnrichValue(canonKey, rawVal) {
+    const val = String(rawVal || '').trim();
+    if (!val) return '';
+    if (!_tplHasBalancedMarkup(val)) return '';
+    if (/<\s*\/?\s*ref\b/i.test(val)) return '';
+    if (/^(?:javascript|vbscript|data):/i.test(val)) return '';
+    if (canonKey === 'url' || canonKey === 'archive-url') {
+        return _tplIsValidHttpUrl(val) ? val : '';
+    }
+    if (canonKey === 'isbn') {
+        return _tplIsValidIsbn(val) ? val : '';
+    }
+    if (canonKey === 'issn') {
+        return _tplIsValidIssn(val) ? val : '';
+    }
+    if (canonKey === 'doi') {
+        return _tplIsValidDoi(val) ? val : '';
+    }
+    if (canonKey === 'url-status') {
+        const low = val.toLowerCase();
+        if (low === 'yes' || low === 'y' || low === 'true' || low === '1' || low === 'dead') return 'dead';
+        if (low === 'no' || low === 'n' || low === 'false' || low === '0' || low === 'live') return 'live';
+        if (low === 'unfit' || low === 'usurped' || low === 'bot: unknown' || low === 'deviated') return low;
+        return '';
+    }
+    if (canonKey === 'title' && _tplIsGenericPlaceholderTitle(val, '')) {
+        return '';
+    }
+    return val;
+}
+
+function _tplExtractWebarchiveParams(donorContent) {
+    const s = String(donorContent || '');
+    const waMatch = /\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?webarchive\b([^}]*)\}\}/i.exec(s);
+    if (!waMatch) return null;
+    const body = waMatch[1] || '';
+    const out = {};
+    const uMatch = /\|\s*url\s*=\s*([^|}\s]+)/i.exec(body);
+    if (uMatch && _tplIsValidHttpUrl(uMatch[1])) {
+        out['archive-url'] = uMatch[1].trim();
+    }
+    const dMatch = /\|\s*date\s*=\s*([^|}]+)/i.exec(body);
+    if (dMatch && dMatch[1].trim()) {
+        out['archive-date'] = dMatch[1].trim();
+    }
+    return out['archive-url'] ? out : null;
+}
+
+function enrichCanonicalCitationTemplate(masterContent, cluster, options) {
+    const rawMaster = String(masterContent || '');
+    if (!Array.isArray(cluster) || cluster.length < 2) {
+        return { content: rawMaster, enrichedFields: [] };
+    }
+
+    const masterTpl = parseCitationTemplateStructure(rawMaster);
+    if (!masterTpl.found || !masterTpl.balanced || !masterTpl.isSingleTopLevel || (!masterTpl.isStandardCite && !masterTpl.isOtherTemplate)) {
+        return { content: rawMaster, enrichedFields: [] };
+    }
+
+    const opts = options || {};
+    const sortedDonors = cluster.slice().sort(function (a, b) {
+        return scoreCitationReferenceQuality(b, opts) - scoreCitationReferenceQuality(a, opts);
+    });
+
+    const populated = new Set(masterTpl.populatedKeys);
+    let hasAuthor = _TPL_AUTHOR_KEYS.some(function (k) { return populated.has(k); });
+    let hasVenue = _TPL_VENUE_KEYS.some(function (k) { return populated.has(k); });
+
+    const additions = [];
+    const enrichedFields = [];
+
+    function recordAddition(key, validVal) {
+        additions.push({ key: key, val: validVal });
+        populated.add(key);
+        enrichedFields.push(key);
+    }
+
+    for (let d = 0; d < sortedDonors.length; d++) {
+        const donor = sortedDonors[d];
+        const donorRaw = (donor && donor.content) || '';
+        if (!donorRaw || donorRaw === rawMaster) continue;
+
+        const donorTpl = parseCitationTemplateStructure(donorRaw);
+        const donorParams = Object.create(null);
+
+        if (donorTpl.found && donorTpl.balanced) {
+            const pKeys = Object.keys(donorTpl.params);
+            for (let pk = 0; pk < pKeys.length; pk++) {
+                donorParams[pKeys[pk]] = donorTpl.params[pKeys[pk]];
+            }
+        }
+        // Also harvest {{Webarchive|url=...|date=...}} when donor has an archive wrapper
+        const waMeta = _tplExtractWebarchiveParams(donorRaw);
+        if (waMeta) {
+            if (!donorParams['archive-url'] && waMeta['archive-url']) {
+                donorParams['archive-url'] = waMeta['archive-url'];
+            }
+            if (!donorParams['archive-date'] && waMeta['archive-date']) {
+                donorParams['archive-date'] = waMeta['archive-date'];
+            }
+        }
+
+        // Atomic author import only when canonical has no author at all
+        if (!hasAuthor) {
+            const dLast = _tplValidateEnrichValue('last', donorParams.last);
+            const dFirst = _tplValidateEnrichValue('first', donorParams.first);
+            const dAuthor = _tplValidateEnrichValue('author', donorParams.author);
+            if (dLast && dFirst) {
+                recordAddition('last', dLast);
+                recordAddition('first', dFirst);
+                hasAuthor = true;
+            } else if (dAuthor) {
+                recordAddition('author', dAuthor);
+                hasAuthor = true;
+            } else if (dLast) {
+                recordAddition('last', dLast);
+                hasAuthor = true;
+            }
+        }
+
+        for (let ek = 0; ek < _TPL_ENRICH_KEYS.length; ek++) {
+            const key = _TPL_ENRICH_KEYS[ek];
+            if (_TPL_VENUE_KEYS.indexOf(key) !== -1 && hasVenue) continue;
+            if (populated.has(key)) continue;
+            if (key === 'pages' && populated.has('page')) continue;
+            if (key === 'page' && populated.has('pages')) continue;
+            if (key === 'year' && populated.has('date')) continue;
+            if (key === 'date' && populated.has('year')) continue;
+
+            const validVal = _tplValidateEnrichValue(key, donorParams[key]);
+            if (!validVal) continue;
+            recordAddition(key, validVal);
+            if (_TPL_VENUE_KEYS.indexOf(key) !== -1) {
+                hasVenue = true;
+            }
+        }
+    }
+
+    if (additions.length === 0) {
+        return { content: rawMaster, enrichedFields: [] };
+    }
+
+    const slotEdits = [];
+    const appendPairs = [];
+
+    for (let i = 0; i < additions.length; i++) {
+        const add = additions[i];
+        const emptySlot = masterTpl.emptySlots[add.key];
+        if (emptySlot) {
+            slotEdits.push({
+                start: emptySlot.valStart,
+                end: emptySlot.valEnd,
+                text: add.val
+            });
+        } else {
+            appendPairs.push('|' + add.key + '=' + add.val);
+        }
+    }
+
+    let updated = rawMaster;
+    if (slotEdits.length > 0) {
+        slotEdits.sort(function (a, b) { return b.start - a.start; });
+        for (let se = 0; se < slotEdits.length; se++) {
+            const edit = slotEdits[se];
+            updated = updated.slice(0, edit.start) + edit.text + updated.slice(edit.end);
+        }
+    }
+
+    if (appendPairs.length > 0) {
+        const updatedTpl = parseCitationTemplateStructure(updated);
+        const closeEnd = updatedTpl.templateEnd !== -1 ? updatedTpl.templateEnd : updated.lastIndexOf(CLOSE_TPL) + 2;
+        const closeStart = closeEnd - 2;
+        if (closeStart >= 0 && updated.startsWith(CLOSE_TPL, closeStart)) {
+            let beforeClose = updated.slice(0, closeStart).replace(/\s+$/, '');
+            if (beforeClose.endsWith('|')) {
+                beforeClose = beforeClose.slice(0, -1).replace(/\s+$/, '');
+            }
+            const afterClose = updated.slice(closeEnd);
+            updated = beforeClose + appendPairs.join('') + CLOSE_TPL + afterClose;
+        }
+    }
+
+    return {
+        content: updated,
+        enrichedFields: enrichedFields
+    };
+}
+
 // @bundle-ignore-start
 module.exports = {
     normalizeTemplateName,
@@ -259,6 +1101,13 @@ module.exports = {
     escapeTemplateParamValue,
     findReferencesHeadingInsertPos,
     applyDuplicateTemplateToWikitext,
-    buildTagEditSummary
+    buildTagEditSummary,
+    isStandardCitationTemplateName,
+    isMeaningfulUserRefName,
+    canonicalizeCitationParamKey,
+    parseCitationTemplateStructure,
+    inspectRefOpeningTagHealth,
+    scoreCitationReferenceQuality,
+    enrichCanonicalCitationTemplate
 };
 // @bundle-ignore-end

@@ -3,7 +3,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { calculateSimilarityPct } = require('../../../src/core/similarity');
+const {
+    calculateSimilarityPct,
+    normalizeCitationTextForComparison,
+    calculateTokenSimilarityPct
+} = require('../../../src/core/similarity');
+const { consolidateDuplicateRefsInWikitext } = require('../../../src/core/wikitextFixer');
 const {
     extractBalancedParamValue,
     extractPageMentionsUnicode,
@@ -194,5 +199,35 @@ test('Proactive v6.1: handles Hindi prose page ranges (47 से 49 पृष्
             { text: 'पुस्तक, 54 से 74 पृष्ठ तक' }
         ]),
         true
+    );
+});
+
+test('v6.5 similarity & Hindi param guards: token similarity merges reordered identical citations at high minSim and Hindi |शीर्षक= years are protected', () => {
+    assert.equal(
+        normalizeCitationTextForComparison('{{Cite web|title=वर्ष २०२४ <!-- c -->|author=अ}}'),
+        '{{cite web|title=वर्ष 2024 |author=अ}}'
+    );
+
+    const tplA = '{{cite news|url=https://example.org/a|title=राष्ट्रीय नीति|author=अजय|date=2025-01-10|newspaper=जनसत्ता}}';
+    const tplB = '{{cite news|newspaper=जनसत्ता|date=2025-01-10|author=अजय|title=राष्ट्रीय नीति|url=https://example.org/a}}';
+    assert.equal(calculateTokenSimilarityPct(tplA, tplB), 100);
+
+    // Parameter-reordered identical-metadata citations should consolidate even with minSim=85
+    const wtReordered = `क<ref>${tplA}</ref> ख<ref>${tplB}</ref>`;
+    const resReordered = consolidateDuplicateRefsInWikitext(wtReordered, 'url_and_sim', 85, false);
+    assert.equal(resReordered.mergedCount, 1);
+
+    // Distinct titles still respect high minSim threshold
+    const wtDistinct = [
+        'अ<ref>{{cite news|url=https://example.org/a|title=पहली रिपोर्ट बहुत अलग लंबी}}</ref>',
+        'ब<ref>{{cite news|url=https://example.org/a|title=संक्षिप्त}}</ref>'
+    ].join(' ');
+    const resDistinct = consolidateDuplicateRefsInWikitext(wtDistinct, 'url_and_sim', 85, false);
+    assert.equal(resDistinct.mergedCount, 0);
+
+    // Hindi non-locator parameter |शीर्षक= with year span 1947-50 must NOT produce a spurious page range diff
+    assert.equal(
+        extractDifferentiatingParams('{{समाचार सन्दर्भ|यूआरएल=https://example.org/hi|शीर्षक=भारत 1947-50 इतिहास}}'),
+        ''
     );
 });

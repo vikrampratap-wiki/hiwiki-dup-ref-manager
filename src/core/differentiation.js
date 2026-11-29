@@ -28,7 +28,10 @@ const _NON_LOCATOR_TEMPLATE_PARAMS = new Set([
     'website', 'work', 'publisher', 'newspaper', 'journal', 'magazine',
     'date', 'access-date', 'accessdate', 'archive-date', 'archivedate',
     'publication-date', 'year', 'author-link', 'editor-link', 'via',
-    'isbn', 'issn', 'doi', 'pmid', 'pmc', 'jstor', 'bibcode', 'arxiv', 'oclc'
+    'isbn', 'issn', 'doi', 'pmid', 'pmc', 'jstor', 'bibcode', 'arxiv', 'oclc',
+    'शीर्षक', 'यूआरएल', 'तिथि', 'दिनांक', 'वर्ष', 'लेखक', 'प्रकाशक',
+    'वेबसाइट', 'पत्रिका', 'समाचारपत्र', 'संग्रह-यूआरएल', 'संग्रह-तिथि',
+    'पहुँच-तिथि', 'भाषा', 'आईएसबीएन', 'डीओआई', 'आईएसएसएन'
 ]);
 
 const _DEVANAGARI_DIGITS_RE = /[\u0966-\u096F]/g;

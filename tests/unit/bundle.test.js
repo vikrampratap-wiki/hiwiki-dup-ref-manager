@@ -94,6 +94,11 @@ function createBundleJQuery(doc) {
                 els.forEach((el) => { el[name] = val; });
                 return api;
             },
+            scrollTop(v) {
+                if (v === undefined) return els[0] ? (els[0].scrollTop || 0) : 0;
+                els.forEach((el) => { el.scrollTop = v; });
+                return api;
+            },
             css(propOrObj, val) {
                 els.forEach((el) => {
                     if (typeof propOrObj === 'string') {
@@ -146,6 +151,9 @@ function createBundleJQuery(doc) {
                 });
                 return wrap(found);
             },
+            filter(fn) {
+                return wrap(els.filter((el, idx) => (typeof fn === 'function' ? fn.call(el, idx, el) : el.matches(fn))));
+            },
             closest(sel) {
                 const found = els.map((el) => el.closest(sel)).filter(Boolean);
                 return wrap(found);
@@ -168,10 +176,12 @@ function createBundleJQuery(doc) {
                 });
                 return wrap(found);
             },
-            append(child) {
-                const nodes = wrap(child);
-                els.forEach((el) => {
-                    nodes.each((_, node) => el.appendChild(node));
+            append(...args) {
+                args.forEach((child) => {
+                    const nodes = wrap(child);
+                    els.forEach((el) => {
+                        nodes.each((_, node) => el.appendChild(node));
+                    });
                 });
                 return api;
             },
@@ -516,4 +526,88 @@ test('dist/DupRefFixer.js executes cleanly in JSDOM vm context for on-page artic
     const table = env.doc.querySelector('.duplicate-references-table');
     assert.ok(table, 'On-page checker should inject .duplicate-references-table above .reflist');
     assert.match(table.textContent, /https:\/\/example\.org\/dup-story/);
+});
+
+test('dist/DupRefFixer.js executes canonical selection, metadata enrichment, and purple shift-up visual diff in JSDOM VM', async () => {
+    const env = createBundleVmEnv({
+        url: 'https://hi.wikipedia.org/wiki/Special:BlankPage/DupRef?mode=fix',
+        config: {
+            wgNamespaceNumber: -1,
+            wgAction: 'view',
+            wgPageName: 'Special:BlankPage/DupRef',
+            wgTitle: 'BlankPage/DupRef',
+            wgCanonicalSpecialPageName: 'Blankpage',
+            wgUserName: 'TestUser'
+        }
+    });
+
+    const wikitext = [
+        'तथ्य १<ref name="auto_1">https://vm.example.org/news</ref>',
+        'तथ्य २<ref>{{cite web|url=https://vm.example.org/other|title=अन्य}}</ref>',
+        'तथ्य ३<ref name="VM_Main">{{समाचार सन्दर्भ|यूआरएल=https://vm.example.org/news|शीर्षक=प्रमुख समाचार|लेखक=अजय|पत्रिका=दैनिक पत्रिका|भाषा=hi}}</ref>',
+        'तथ्य ४<ref>{{cite web|url=https://vm.example.org/news|title=प्रमुख समाचार|archive-url=https://web.archive.org/web/2025/https://vm.example.org/news|date=2025-02-01}}</ref>',
+        'तथ्य ५<ref>{{cite web|url=https://vm.example.org/tail|title=अंतिम}}</ref>',
+        '== सन्दर्भ ==',
+        '{{Reflist}}'
+    ].join('\n');
+
+    const edits = [];
+    let origGet = env.mw.Api.prototype.get;
+    env.mw.Api.prototype.get = function (params) {
+        env.apiCalls.push({ method: 'GET', opts: this.opts, params });
+        if (params.action === 'query' && params.prop === 'revisions') {
+            return Promise.resolve({
+                query: {
+                    pages: [{
+                        title: 'VM Canonical Test',
+                        revisions: [{
+                            revid: 777,
+                            timestamp: '2026-11-29T01:00:00Z',
+                            slots: { main: { content: wikitext } }
+                        }]
+                    }]
+                }
+            });
+        }
+        return origGet.call(this, params);
+    };
+    env.mw.Api.prototype.post = function (params) {
+        env.apiCalls.push({ method: 'POST', opts: this.opts, params });
+        if (params.action === 'parse') {
+            const isNew = String(params.text || '').includes('VM_Main" />');
+            const html = isNew
+                ? '<div class="mw-parser-output"><p>क<sup class="reference">[1]</sup> ख<sup class="reference">[2]</sup></p><p>ग<sup class="reference">[1]</sup> घ<sup class="reference">[1]</sup></p><p>ङ<sup class="reference">[3]</sup></p><ol class="references"><li>प्रमुख समाचार</li><li>अन्य</li><li>अंतिम</li></ol></div>'
+                : '<div class="mw-parser-output"><p>क<sup class="reference">[1]</sup> ख<sup class="reference">[2]</sup></p><p>ग<sup class="reference">[3]</sup> घ<sup class="reference">[4]</sup></p><p>ङ<sup class="reference">[5]</sup></p><ol class="references"><li>https://vm.example.org/news</li><li>अन्य</li><li>प्रमुख समाचार</li><li>प्रमुख समाचार पुरालेख</li><li>अंतिम</li></ol></div>';
+            return Promise.resolve({ parse: { text: html } });
+        }
+        return Promise.resolve({});
+    };
+    env.mw.Api.prototype.postWithToken = function (tok, params) {
+        edits.push(params);
+        return Promise.resolve({ edit: { result: 'Success' } });
+    };
+
+    env.$('#drm-input-a').val('VM Canonical Test');
+    env.$('#drm-fix-op-mode').val('review');
+    env.$('#drm-fix-start-btn').trigger('click');
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.ok(env.doc.querySelector('.drm-canonical-badge'), 'Bundled UI should indicate canonical selection');
+    assert.ok(env.doc.querySelector('.drm-enriched-badge'), 'Bundled UI should show enriched fields');
+
+    env.$('.drm-visual-preview-btn').trigger('click');
+    await new Promise((r) => setTimeout(r, 40));
+
+    const shiftedInline = env.doc.querySelector('.drm-vdiff-inline-shifted');
+    assert.ok(shiftedInline, 'Bundled visual diff must render purple ^[3] shift-up badge');
+    assert.equal(shiftedInline.textContent, '^[3]');
+    assert.equal(shiftedInline.getAttribute('title'), 'नीचे से ऊपर खिसका: [5] → [3]');
+    assert.ok(env.doc.querySelector('.drm-vdiff-legend'), 'Legend must render inside bundled visual diff');
+
+    env.$('#drm-save-all-btn').trigger('click');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(edits.length, 1);
+    assert.ok(edits[0].text.includes('<ref name="VM_Main">{{समाचार सन्दर्भ|'));
+    assert.ok(edits[0].text.includes('|archive-url=https://web.archive.org/web/2025/https://vm.example.org/news'));
+    assert.ok(edits[0].text.includes('|date=2025-02-01'));
 });

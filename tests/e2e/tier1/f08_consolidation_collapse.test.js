@@ -125,4 +125,69 @@ describe('Tier 1 — F8: Reference Consolidation & Adjacent Repeat Collapse', ()
             env.destroy();
         }
     });
+
+    it('prefers standard error-free canonical template over bare URL, preserves meaningful name, enriches missing fields, and shows purple ^ visual shift-up indicators', async () => {
+        const bareUrlFirst = 'https://e2e.example.org/report';
+        const brokenDup = '{{cite web|url=https://e2e.example.org/report|title=Broken |||=junk {{unclosed}}';
+        const richCanon = '{{cite news|url=https://e2e.example.org/report|title=वार्षिक प्रतिवेदन|author=राजीव|newspaper=दैनिक समाचार}}';
+        const donorArchive = '{{cite web|url=https://e2e.example.org/report|title=वार्षिक प्रतिवेदन|archive-url=https://web.archive.org/web/20250105/https://e2e.example.org/report|date=2025-01-05}}';
+        const wt = [
+            `पहला<ref name=":0">${bareUrlFirst}</ref>`,
+            `दूसरा<ref>${brokenDup}</ref>`,
+            `तीसरा<ref name="Annual_Report_2025">${richCanon}</ref>`,
+            `चौथा<ref>${donorArchive}</ref>`,
+            'पांचवा<ref>{{cite web|url=https://e2e.example.org/downstream|title=नीचे वाला सन्दर्भ}}</ref>',
+            '== सन्दर्भ ==',
+            '{{Reflist}}'
+        ].join('\n');
+
+        const env = bootSpecialPage({
+            pages: {
+                'प्रामाणिक चयन लेख': { wikitext: wt }
+            }
+        });
+        const OrigApi = env.mw.Api;
+        env.mw.Api = function (opts) {
+            const inner = new OrigApi(opts);
+            const origPost = inner.post.bind(inner);
+            inner.post = function (params, ajaxOpts) {
+                if (params && params.action === 'parse' && params.text !== undefined) {
+                    const isNew = String(params.text || '').includes('Annual_Report_2025" />');
+                    const html = isNew
+                        ? '<div class="mw-parser-output"><p>पहला<sup class="reference">[1]</sup> तीसरा<sup class="reference">[1]</sup> पांचवा<sup class="reference">[2]</sup></p><ol class="references"><li><a href="https://e2e.example.org/report">वार्षिक प्रतिवेदन</a></li><li>नीचे वाला सन्दर्भ</li></ol></div>'
+                        : '<div class="mw-parser-output"><p>पहला<sup class="reference">[1]</sup> तीसरा<sup class="reference">[3]</sup> पांचवा<sup class="reference">[5]</sup></p><ol class="references"><li>https://e2e.example.org/report</li><li>Broken</li><li><a href="https://e2e.example.org/report">वार्षिक प्रतिवेदन</a></li><li><a href="https://e2e.example.org/report">वार्षिक प्रतिवेदन</a> पुरालेख</li><li>नीचे वाला सन्दर्भ</li></ol></div>';
+                    return Promise.resolve({ parse: { text: html } });
+                }
+                return origPost(params, ajaxOpts);
+            };
+            return inner;
+        };
+        try {
+            await runFix(env, { titles: ['प्रामाणिक चयन लेख'], opMode: 'review', matchRule: 'url_and_sim', minSim: 0 });
+            assert.ok(env.document.querySelector('.drm-canonical-badge'), 'Canonical selection badge must appear in Review details');
+            assert.ok(env.document.querySelector('.drm-enriched-badge'), 'Metadata enrichment badge must appear in Review details');
+
+            // Inspect Visual Diff before saving: verify purple ^[2] shift-up badge & tooltip ([5] -> [2])
+            env.$('#drm-results-tbody tr.drm-result-row .drm-visual-preview-btn').trigger('click');
+            await env.waitFor(() => Boolean(env.document.querySelector('.drm-vdiff-container')));
+            const shiftedBadge = env.document.querySelector('.drm-vdiff-inline-shifted');
+            assert.ok(shiftedBadge, 'Shifted-up inline ref must render with purple class and ^ prefix');
+            assert.equal(shiftedBadge.textContent, '^[2]');
+            assert.equal(shiftedBadge.getAttribute('title'), 'नीचे से ऊपर खिसका: [5] → [2]');
+
+            env.$('#drm-save-all-btn').trigger('click');
+            await env.waitFor(() => env.edits.length === 1 && !env.$('#drm-stop-btn').is(':visible'));
+            await env.flush();
+
+            const out = env.edits[0].text;
+            assert.ok(
+                out.includes('<ref name="Annual_Report_2025">{{cite news|url=https://e2e.example.org/report|title=वार्षिक प्रतिवेदन|author=राजीव|newspaper=दैनिक समाचार|date=2025-01-05|archive-url=https://web.archive.org/web/20250105/https://e2e.example.org/report}}</ref>'),
+                'Consolidated wikitext must keep canonical rich {{cite news}}, meaningful name, and safe missing metadata'
+            );
+            assert.ok(!out.includes('name=":0"'), 'Auto name :0 must be replaced by meaningful Annual_Report_2025');
+            assert.equal((out.match(/<ref name="Annual_Report_2025" \/>/g) || []).length, 3);
+        } finally {
+            env.destroy();
+        }
+    });
 });
