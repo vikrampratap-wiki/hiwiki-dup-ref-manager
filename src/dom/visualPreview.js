@@ -240,53 +240,40 @@ function _vpStripDuplicateCiteHtmlInClone(clone) {
     }
 }
 
-function _vpExtractRefListItems(rootEl) {
-    const lists = Array.from(rootEl.querySelectorAll('ol.references, .reflist > ol, .mw-references-wrap > ol'));
-    const items = [];
-    const seenLis = new Set();
-    let globalCounter = 0;
-    for (let l = 0; l < lists.length; l++) {
-        const ol = lists[l];
-        if (ol.closest && ol.closest('li')) continue;
-        const rawStart = ol.getAttribute ? ol.getAttribute('start') : null;
-        const parsedStart = rawStart ? parseInt(rawStart, 10) : 1;
-        const listStart = Number.isFinite(parsedStart) && parsedStart > 0 ? parsedStart : 1;
-        const lis = Array.from(ol.children || []);
-        let localCounter = 0;
-        for (let i = 0; i < lis.length; i++) {
-            const li = lis[i];
-            if (!li.tagName || li.tagName.toLowerCase() !== 'li' || seenLis.has(li)) continue;
-            seenLis.add(li);
-            globalCounter++;
-            localCounter++;
-            const refTextSpan = li.querySelector('.reference-text') || li;
-            const clone = refTextSpan.cloneNode(true);
-            const backlinks = clone.querySelectorAll('.mw-cite-backlink');
-            for (let b = 0; b < backlinks.length; b++) {
-                if (backlinks[b].parentNode) backlinks[b].parentNode.removeChild(backlinks[b]);
-            }
-            _vpStripDuplicateCiteHtmlInClone(clone);
-            const cleanCiteText = _vpGetNormalizedTextWithRefs(clone) || _vpGetNormalizedTextWithRefs(refTextSpan);
-            const normCiteText = normalizeCitationTextForComparison(cleanCiteText);
-            const keyInfo = _vpExtractCiteTargetKeys(clone, cleanCiteText);
-            const backlinkCount = li.querySelectorAll('.mw-cite-backlink a').length || (li.querySelector('.mw-cite-backlink') ? 1 : 0);
-            items.push({
-                num: globalCounter,
-                localNum: localCounter,
-                listIndex: l,
-                listStart: listStart,
-                id: li.id || ('ref-' + globalCounter),
-                html: li.innerHTML,
-                cleanCiteText: cleanCiteText,
-                normCiteText: normCiteText,
-                primaryKeys: keyInfo.primaryKeys,
-                secondaryKeys: keyInfo.secondaryKeys,
-                targetKeys: keyInfo.primaryKeys.size > 0 ? keyInfo.primaryKeys : keyInfo.allKeys,
-                backlinkCount: backlinkCount
-            });
+function _vpFindHeadingForRefList(olEl, rootEl) {
+    let cur = olEl;
+    if (cur && cur.closest) {
+        const reflistWrap = cur.closest('.reflist, .mw-references-wrap');
+        if (reflistWrap && rootEl && rootEl.contains(reflistWrap)) {
+            cur = reflistWrap;
         }
     }
-    return items;
+    while (cur && cur !== rootEl && cur.parentElement) {
+        let sib = cur.previousElementSibling;
+        while (sib) {
+            if (sib.classList && sib.classList.contains('mw-heading')) {
+                const h = sib.querySelector('h1, h2, h3, h4, h5, h6') || sib;
+                return _vpGetNormalizedTextWithRefs(h);
+            }
+            if (/^H[1-6]$/i.test(sib.tagName || '')) {
+                return _vpGetNormalizedTextWithRefs(sib);
+            }
+            if (
+                (sib.classList && (sib.classList.contains('reflist') || sib.classList.contains('mw-references-wrap'))) ||
+                (sib.tagName && sib.tagName.toLowerCase() === 'ol' && sib.classList && sib.classList.contains('references')) ||
+                (sib.querySelector && sib.querySelector('ol.references, .reflist, .mw-references-wrap'))
+            ) {
+                return '';
+            }
+            if (sib.querySelector) {
+                const nestedH = sib.querySelector('h1, h2, h3, h4, h5, h6');
+                if (nestedH) return _vpGetNormalizedTextWithRefs(nestedH);
+            }
+            sib = sib.previousElementSibling;
+        }
+        cur = cur.parentElement;
+    }
+    return '';
 }
 
 function _vpDevanagariDigitsToAscii(str) {
@@ -301,15 +288,128 @@ function _vpParseSupReferenceMeta(supEl) {
     const asciiText = _vpDevanagariDigitsToAscii(stripped);
     const numMatch = /(\d+)\s*$/.exec(asciiText);
     const num = numMatch ? parseInt(numMatch[1], 10) : null;
+    const rawGroup = numMatch ? stripped.slice(0, Math.max(0, stripped.length - numMatch[0].length)).trim() : '';
     const anchor = supEl.querySelector ? supEl.querySelector('a[href^="#"]') : null;
     const href = anchor ? (anchor.getAttribute('href') || '') : '';
     const noteId = href.charAt(0) === '#' ? href.slice(1) : '';
     return {
         rawText: rawText,
         label: stripped || rawText,
+        group: rawGroup,
         num: num,
         noteId: noteId
     };
+}
+
+function _vpCollectNoteGroupById(rootEl) {
+    const map = new Map();
+    if (!rootEl || !rootEl.querySelectorAll) return map;
+    const sups = rootEl.querySelectorAll('sup.reference');
+    for (let i = 0; i < sups.length; i++) {
+        const meta = _vpParseSupReferenceMeta(sups[i]);
+        if (meta.noteId && !map.has(meta.noteId)) {
+            map.set(meta.noteId, meta.group || '');
+        }
+    }
+    return map;
+}
+
+function _vpExtractRefListsData(rootEl) {
+    const candidates = Array.from(rootEl.querySelectorAll('ol.references, .reflist > ol, .mw-references-wrap > ol'));
+    const items = [];
+    const listsMeta = [];
+    const seenOls = new Set();
+    const seenLis = new Set();
+    const noteGroupById = _vpCollectNoteGroupById(rootEl);
+    let globalCounter = 0;
+
+    for (let c = 0; c < candidates.length; c++) {
+        const ol = candidates[c];
+        if (seenOls.has(ol)) continue;
+        if (ol.closest && (ol.closest('li') || ol.closest('.navbox, .toc, .duplicate-references-table'))) continue;
+        if (ol.parentElement && ol.parentElement.closest && ol.parentElement.closest('ol.references')) continue;
+        seenOls.add(ol);
+
+        const listIdx = listsMeta.length;
+        const rawStart = ol.getAttribute ? ol.getAttribute('start') : null;
+        const parsedStart = rawStart ? parseInt(rawStart, 10) : 1;
+        const listStart = Number.isFinite(parsedStart) && parsedStart > 0 ? parsedStart : 1;
+        const sectionTitle = _vpFindHeadingForRefList(ol, rootEl);
+
+        const lis = Array.from(ol.children || []);
+        let localCounter = 0;
+        let visibleCounter = listStart - 1;
+        let inferredGroup = null;
+        const listStartItemIdx = items.length;
+
+        for (let i = 0; i < lis.length; i++) {
+            const li = lis[i];
+            if (!li.tagName || li.tagName.toLowerCase() !== 'li' || seenLis.has(li)) continue;
+            seenLis.add(li);
+            globalCounter++;
+            localCounter++;
+
+            const rawValAttr = li.getAttribute ? li.getAttribute('value') : null;
+            const parsedVal = rawValAttr ? parseInt(rawValAttr, 10) : NaN;
+            const hasExplicitValue = Number.isFinite(parsedVal) && parsedVal > 0;
+            if (hasExplicitValue) {
+                visibleCounter = parsedVal;
+            } else {
+                visibleCounter++;
+            }
+
+            if (li.id && noteGroupById.has(li.id) && inferredGroup === null) {
+                inferredGroup = noteGroupById.get(li.id);
+            }
+
+            const refTextSpan = li.querySelector('.reference-text') || li;
+            const clone = refTextSpan.cloneNode(true);
+            const backlinks = clone.querySelectorAll('.mw-cite-backlink');
+            for (let b = 0; b < backlinks.length; b++) {
+                if (backlinks[b].parentNode) backlinks[b].parentNode.removeChild(backlinks[b]);
+            }
+            _vpStripDuplicateCiteHtmlInClone(clone);
+            const cleanCiteText = _vpGetNormalizedTextWithRefs(clone) || _vpGetNormalizedTextWithRefs(refTextSpan);
+            const normCiteText = normalizeCitationTextForComparison(cleanCiteText);
+            const keyInfo = _vpExtractCiteTargetKeys(clone, cleanCiteText);
+            const backlinkCount = li.querySelectorAll('.mw-cite-backlink a').length || (li.querySelector('.mw-cite-backlink') ? 1 : 0);
+            items.push({
+                num: globalCounter,
+                localNum: localCounter,
+                displayNum: visibleCounter,
+                hasExplicitValue: hasExplicitValue,
+                listIndex: listIdx,
+                listStart: listStart,
+                inferredGroup: inferredGroup || '',
+                id: li.id || ('ref-' + listIdx + '-' + visibleCounter),
+                html: li.innerHTML,
+                cleanCiteText: cleanCiteText,
+                normCiteText: normCiteText,
+                primaryKeys: keyInfo.primaryKeys,
+                secondaryKeys: keyInfo.secondaryKeys,
+                targetKeys: keyInfo.primaryKeys.size > 0 ? keyInfo.primaryKeys : keyInfo.allKeys,
+                backlinkCount: backlinkCount
+            });
+        }
+
+        const resolvedGroup = inferredGroup || '';
+        for (let k = listStartItemIdx; k < items.length; k++) {
+            items[k].inferredGroup = resolvedGroup;
+        }
+        listsMeta.push({
+            listIndex: listIdx,
+            listStart: listStart,
+            sectionTitle: sectionTitle,
+            inferredGroup: resolvedGroup,
+            count: items.length - listStartItemIdx
+        });
+    }
+
+    return { items: items, listsMeta: listsMeta };
+}
+
+function _vpExtractRefListItems(rootEl) {
+    return _vpExtractRefListsData(rootEl).items;
 }
 
 function _vpMatchBodyBlocks(oldBlocks, newBlocks) {
@@ -331,40 +431,133 @@ function _vpMatchBodyBlocks(oldBlocks, newBlocks) {
     return matchedPairs;
 }
 
+function _vpExtractBlockRefClusters(blockEl) {
+    if (!blockEl) return [];
+    const clone = blockEl.cloneNode(true);
+    const rpNodes = clone.querySelectorAll ? clone.querySelectorAll('span.reference') : [];
+    for (let r = 0; r < rpNodes.length; r++) {
+        if (rpNodes[r].parentNode) rpNodes[r].parentNode.removeChild(rpNodes[r]);
+    }
+
+    const clusters = [];
+    let curText = '';
+    let activeSups = null;
+
+    function walk(node) {
+        if (!node) return;
+        if (node.nodeType === 3) {
+            const val = node.nodeValue || '';
+            if (activeSups !== null && /\S/.test(val)) {
+                clusters.push({ leftRaw: curText, sups: activeSups, rightStartIdx: curText.length });
+                curText = '';
+                activeSups = null;
+            }
+            curText += val;
+            return;
+        }
+        if (node.nodeType !== 1) return;
+        const tag = node.tagName ? node.tagName.toLowerCase() : '';
+        if (tag === 'sup' && node.classList && node.classList.contains('reference')) {
+            if (activeSups === null) activeSups = [];
+            activeSups.push(node);
+            return;
+        }
+        const kids = node.childNodes || [];
+        for (let k = 0; k < kids.length; k++) walk(kids[k]);
+    }
+    walk(clone);
+
+    if (activeSups !== null) {
+        clusters.push({ leftRaw: curText, sups: activeSups, rightRaw: '' });
+        curText = '';
+    }
+    for (let i = 0; i < clusters.length; i++) {
+        const rightText = (i + 1 < clusters.length) ? clusters[i + 1].leftRaw : curText;
+        const leftNorm = clusters[i].leftRaw.replace(/\s+/g, ' ').trim();
+        const rightNorm = rightText.replace(/\s+/g, ' ').trim();
+        clusters[i].slotKey = leftNorm.slice(-24) + '||' + rightNorm.slice(0, 24);
+        clusters[i].metas = clusters[i].sups.map(_vpParseSupReferenceMeta);
+    }
+    return clusters;
+}
+
 function _vpCollectInlineEvidence(matchedBlockPairs, oldRefs, newRefs) {
     const oldIdxById = new Map();
+    const oldIdxByGroupNum = new Map();
     const oldIdxByNum = new Map();
     const newIdxById = new Map();
+    const newIdxByGroupNum = new Map();
     const newIdxByNum = new Map();
     for (let i = 0; i < oldRefs.length; i++) {
         if (oldRefs[i].id) oldIdxById.set(oldRefs[i].id, i);
-        if (!oldIdxByNum.has(oldRefs[i].num)) oldIdxByNum.set(oldRefs[i].num, i);
+        const gk = (oldRefs[i].inferredGroup || '') + '::' + oldRefs[i].displayNum;
+        if (!oldIdxByGroupNum.has(gk)) oldIdxByGroupNum.set(gk, i);
+        if (!oldIdxByNum.has(oldRefs[i].displayNum)) oldIdxByNum.set(oldRefs[i].displayNum, i);
     }
     for (let j = 0; j < newRefs.length; j++) {
         if (newRefs[j].id) newIdxById.set(newRefs[j].id, j);
-        if (!newIdxByNum.has(newRefs[j].num)) newIdxByNum.set(newRefs[j].num, j);
+        const gk = (newRefs[j].inferredGroup || '') + '::' + newRefs[j].displayNum;
+        if (!newIdxByGroupNum.has(gk)) newIdxByGroupNum.set(gk, j);
+        if (!newIdxByNum.has(newRefs[j].displayNum)) newIdxByNum.set(newRefs[j].displayNum, j);
     }
-    function resolveIdx(meta, byId, byNum) {
+    function resolveIdx(meta, byId, byGroupNum, byNum) {
         if (meta.noteId && byId.has(meta.noteId)) return byId.get(meta.noteId);
-        if (meta.num !== null && byNum.has(meta.num)) return byNum.get(meta.num);
+        if (meta.num !== null) {
+            const gk = (meta.group || '') + '::' + meta.num;
+            if (byGroupNum.has(gk)) return byGroupNum.get(gk);
+            if (byNum.has(meta.num)) return byNum.get(meta.num);
+        }
         return -1;
     }
 
     const pairVotes = Array.from({ length: oldRefs.length }, function () { return new Map(); });
     const earliestOrigForNew = new Array(newRefs.length).fill(-1);
 
+    function recordVote(oi, nj) {
+        if (oi !== -1 && nj !== -1 && oldRefs[oi].listIndex === newRefs[nj].listIndex) {
+            pairVotes[oi].set(nj, (pairVotes[oi].get(nj) || 0) + 1);
+            if (earliestOrigForNew[nj] === -1 || oi < earliestOrigForNew[nj]) {
+                earliestOrigForNew[nj] = oi;
+            }
+        }
+    }
+
     for (let p = 0; p < matchedBlockPairs.length; p++) {
         const pair = matchedBlockPairs[p];
         const oldSups = Array.from(pair.ob.el.querySelectorAll('sup.reference'));
         const newSups = Array.from(pair.nb.el.querySelectorAll('sup.reference'));
-        if (oldSups.length === 0 || oldSups.length !== newSups.length) continue;
-        for (let k = 0; k < oldSups.length; k++) {
-            const oi = resolveIdx(_vpParseSupReferenceMeta(oldSups[k]), oldIdxById, oldIdxByNum);
-            const nj = resolveIdx(_vpParseSupReferenceMeta(newSups[k]), newIdxById, newIdxByNum);
-            if (oi !== -1 && nj !== -1 && oldRefs[oi].listIndex === newRefs[nj].listIndex) {
-                pairVotes[oi].set(nj, (pairVotes[oi].get(nj) || 0) + 1);
-                if (earliestOrigForNew[nj] === -1 || oi < earliestOrigForNew[nj]) {
-                    earliestOrigForNew[nj] = oi;
+        if (oldSups.length === 0) continue;
+
+        if (oldSups.length === newSups.length) {
+            for (let k = 0; k < oldSups.length; k++) {
+                const oi = resolveIdx(_vpParseSupReferenceMeta(oldSups[k]), oldIdxById, oldIdxByGroupNum, oldIdxByNum);
+                const nj = resolveIdx(_vpParseSupReferenceMeta(newSups[k]), newIdxById, newIdxByGroupNum, newIdxByNum);
+                recordVote(oi, nj);
+            }
+        } else if (newSups.length > 0) {
+            const oldClusters = _vpExtractBlockRefClusters(pair.ob.el);
+            const newClusters = _vpExtractBlockRefClusters(pair.nb.el);
+            const newBySlot = new Map();
+            for (let c = 0; c < newClusters.length; c++) {
+                const sk = newClusters[c].slotKey;
+                if (!sk || sk === '||') continue;
+                if (!newBySlot.has(sk)) newBySlot.set(sk, []);
+                newBySlot.get(sk).push(newClusters[c]);
+            }
+            for (let c = 0; c < oldClusters.length; c++) {
+                const oc = oldClusters[c];
+                const q = newBySlot.get(oc.slotKey);
+                if (!q || q.length === 0) continue;
+                const nc = q.shift();
+                for (let oiIdx = 0; oiIdx < oc.metas.length; oiIdx++) {
+                    const oi = resolveIdx(oc.metas[oiIdx], oldIdxById, oldIdxByGroupNum, oldIdxByNum);
+                    if (oi === -1) continue;
+                    for (let njIdx = 0; njIdx < nc.metas.length; njIdx++) {
+                        const nj = resolveIdx(nc.metas[njIdx], newIdxById, newIdxByGroupNum, newIdxByNum);
+                        if (nj !== -1 && !_vpAnalyzeTargetKeyMatch(oldRefs[oi], newRefs[nj]).primaryConflict) {
+                            recordVote(oi, nj);
+                        }
+                    }
                 }
             }
         }
@@ -375,96 +568,135 @@ function _vpCollectInlineEvidence(matchedBlockPairs, oldRefs, newRefs) {
     };
 }
 
-function _vpBuildWikitextDefSequence(wikitext) {
+function _vpBuildWikitextDefSequencesByGroup(wikitext) {
     const wt = String(wikitext || '');
     if (!wt) return null;
     const ignored = getIgnoredRanges(wt);
     const ldr = getLdrRanges(wt, ignored);
     const tokens = parseRefTokensSafely(wt, ignored, ldr);
-    const namedMap = new Map();
-    const defs = [];
-    const inlineOccs = [];
+    const byGroup = new Map();
+
+    function getGroupEntry(g) {
+        let entry = byGroup.get(g);
+        if (!entry) {
+            entry = { defs: [], namedMap: new Map(), inlineOccs: [] };
+            byGroup.set(g, entry);
+        }
+        return entry;
+    }
 
     for (let i = 0; i < tokens.length; i++) {
         const tk = tokens[i];
         if (tk.isInsideLDR || tk.follow || tk.extends) continue;
         const g = tk.group || '';
         const n = tk.name || '';
-        const nameKey = n ? (g + '::' + n) : '';
+        const entry = getGroupEntry(g);
         let defIdx = -1;
-        if (nameKey && namedMap.has(nameKey)) {
-            defIdx = namedMap.get(nameKey);
+        if (n && entry.namedMap.has(n)) {
+            defIdx = entry.namedMap.get(n);
         } else {
-            defIdx = defs.length;
-            defs.push({ defIdx: defIdx, group: g, name: n });
-            if (nameKey) namedMap.set(nameKey, defIdx);
+            defIdx = entry.defs.length;
+            entry.defs.push({ defIdx: defIdx, group: g, name: n });
+            if (n) entry.namedMap.set(n, defIdx);
         }
-        inlineOccs.push({
+        const leftRaw = wt.slice(Math.max(0, tk.start - 160), tk.start)
+            .replace(/<ref\b[^>]*>[\s\S]*?<\/ref\s*>|<ref\b[^>]*\/\s*>/gi, ' ')
+            .replace(/\{\{\s*(?:rp|rps|r\/p)\s*\|[^}]*\}\}/gi, ' ')
+            .replace(/\s+/g, ' ').trim();
+        const rightRaw = wt.slice(tk.end, Math.min(wt.length, tk.end + 160))
+            .replace(/<ref\b[^>]*>[\s\S]*?<\/ref\s*>|<ref\b[^>]*\/\s*>/gi, ' ')
+            .replace(/\{\{\s*(?:rp|rps|r\/p)\s*\|[^}]*\}\}/gi, ' ')
+            .replace(/\s+/g, ' ').trim();
+        entry.inlineOccs.push({
             defIdx: defIdx,
-            start: tk.start,
-            end: tk.end,
-            group: g,
-            name: n,
-            isSelfClosing: tk.isSelfClosing
+            ctxKey: leftRaw.slice(-24) + '||' + rightRaw.slice(0, 24)
         });
     }
-
-    // Build stripped prose contexts around each inline ref occurrence
-    function extractCtx(idx) {
-        const occ = inlineOccs[idx];
-        const leftRaw = wt.slice(Math.max(0, occ.start - 160), occ.start)
-            .replace(/<ref\b[^>]*>[\s\S]*?<\/ref\s*>|<ref\b[^>]*\/\s*>/gi, ' ')
-            .replace(/\{\{\s*(?:rp|rps|r\/p)\s*\|[^}]*\}\}/gi, ' ')
-            .replace(/\s+/g, ' ').trim();
-        const rightRaw = wt.slice(occ.end, Math.min(wt.length, occ.end + 160))
-            .replace(/<ref\b[^>]*>[\s\S]*?<\/ref\s*>|<ref\b[^>]*\/\s*>/gi, ' ')
-            .replace(/\{\{\s*(?:rp|rps|r\/p)\s*\|[^}]*\}\}/gi, ' ')
-            .replace(/\s+/g, ' ').trim();
-        return leftRaw.slice(-24) + '||' + rightRaw.slice(0, 24);
-    }
-    for (let i = 0; i < inlineOccs.length; i++) {
-        inlineOccs[i].ctxKey = extractCtx(i);
-    }
-    return { defs: defs, namedMap: namedMap, inlineOccs: inlineOccs };
+    return byGroup;
 }
 
-function _vpCollectWikitextMergeEvidence(oldWikitext, newWikitext, oldRefs, newRefs) {
+function _vpCollectWikitextMergeEvidence(oldWikitext, newWikitext, oldRefs, newRefs, oldListsMeta, newListsMeta) {
     if (!oldWikitext || !newWikitext) return null;
-    if (oldRefs.some(function (r) { return r.listIndex > 0; }) || newRefs.some(function (r) { return r.listIndex > 0; })) {
-        return null;
+    const oldWtByGroup = _vpBuildWikitextDefSequencesByGroup(oldWikitext);
+    const newWtByGroup = _vpBuildWikitextDefSequencesByGroup(newWikitext);
+    if (!oldWtByGroup || !newWtByGroup) return null;
+
+    const oldGlobalIdxByList = new Map();
+    const newGlobalIdxByList = new Map();
+    for (let i = 0; i < oldRefs.length; i++) {
+        const l = oldRefs[i].listIndex;
+        if (!oldGlobalIdxByList.has(l)) oldGlobalIdxByList.set(l, []);
+        oldGlobalIdxByList.get(l).push(i);
     }
-    const oldSeq = _vpBuildWikitextDefSequence(oldWikitext);
-    const newSeq = _vpBuildWikitextDefSequence(newWikitext);
-    if (!oldSeq || !newSeq) return null;
-    if (oldSeq.defs.length !== oldRefs.length || newSeq.defs.length !== newRefs.length) {
-        return null;
-    }
-    const oldGroups = new Set(oldSeq.defs.map(function (d) { return d.group; }));
-    const newGroups = new Set(newSeq.defs.map(function (d) { return d.group; }));
-    if (oldGroups.size > 1 || newGroups.size > 1) {
-        return null;
+    for (let j = 0; j < newRefs.length; j++) {
+        const l = newRefs[j].listIndex;
+        if (!newGlobalIdxByList.has(l)) newGlobalIdxByList.set(l, []);
+        newGlobalIdxByList.get(l).push(j);
     }
 
     const wtMergeVotes = Array.from({ length: oldRefs.length }, function () { return new Map(); });
-    const newByCtx = new Map();
-    for (let j = 0; j < newSeq.inlineOccs.length; j++) {
-        const nOcc = newSeq.inlineOccs[j];
-        if (!nOcc.ctxKey || nOcc.ctxKey === '||') continue;
-        if (!newByCtx.has(nOcc.ctxKey)) newByCtx.set(nOcc.ctxKey, []);
-        newByCtx.get(nOcc.ctxKey).push(nOcc);
+    const usedGroups = new Set();
+
+    function scoreGroupIntoList(groupName, listIdx) {
+        const oldWt = oldWtByGroup.get(groupName);
+        const newWt = newWtByGroup.get(groupName);
+        const oldListIds = oldGlobalIdxByList.get(listIdx) || [];
+        const newListIds = newGlobalIdxByList.get(listIdx) || [];
+        if (!oldWt || !newWt) return false;
+        if (oldWt.defs.length !== oldListIds.length || newWt.defs.length !== newListIds.length) return false;
+
+        usedGroups.add(groupName);
+        const newByCtx = new Map();
+        for (let j = 0; j < newWt.inlineOccs.length; j++) {
+            const nOcc = newWt.inlineOccs[j];
+            if (!nOcc.ctxKey || nOcc.ctxKey === '||') continue;
+            if (!newByCtx.has(nOcc.ctxKey)) newByCtx.set(nOcc.ctxKey, []);
+            newByCtx.get(nOcc.ctxKey).push(nOcc);
+        }
+        for (let i = 0; i < oldWt.inlineOccs.length; i++) {
+            const oOcc = oldWt.inlineOccs[i];
+            const queue = newByCtx.get(oOcc.ctxKey);
+            if (!queue || queue.length === 0) continue;
+            const matchedNew = queue.shift();
+            const oi = oldListIds[oOcc.defIdx];
+            const nj = newListIds[matchedNew.defIdx];
+            if (typeof oi === 'number' && typeof nj === 'number') {
+                wtMergeVotes[oi].set(nj, (wtMergeVotes[oi].get(nj) || 0) + 1);
+            }
+        }
+        return true;
     }
 
-    for (let i = 0; i < oldSeq.inlineOccs.length; i++) {
-        const oOcc = oldSeq.inlineOccs[i];
-        const queue = newByCtx.get(oOcc.ctxKey);
-        if (!queue || queue.length === 0) continue;
-        const matchedNew = queue.shift();
-        const oi = oOcc.defIdx;
-        const nj = matchedNew.defIdx;
-        if (oi >= 0 && oi < oldRefs.length && nj >= 0 && nj < newRefs.length && oldRefs[oi].listIndex === newRefs[nj].listIndex) {
-            wtMergeVotes[oi].set(nj, (wtMergeVotes[oi].get(nj) || 0) + 1);
+    const unmatchedLists = [];
+    oldGlobalIdxByList.forEach(function (_, listIdx) {
+        if (!newGlobalIdxByList.has(listIdx)) return;
+        const metaOld = Array.isArray(oldListsMeta) ? oldListsMeta[listIdx] : null;
+        const metaNew = Array.isArray(newListsMeta) ? newListsMeta[listIdx] : null;
+        const grp = (metaNew && metaNew.inferredGroup) || (metaOld && metaOld.inferredGroup) || '';
+        if (grp && oldWtByGroup.has(grp) && newWtByGroup.has(grp) && !usedGroups.has(grp)) {
+            if (!scoreGroupIntoList(grp, listIdx)) unmatchedLists.push(listIdx);
+        } else {
+            unmatchedLists.push(listIdx);
+        }
+    });
+
+    for (let u = 0; u < unmatchedLists.length; u++) {
+        const listIdx = unmatchedLists[u];
+        const oLen = (oldGlobalIdxByList.get(listIdx) || []).length;
+        const nLen = (newGlobalIdxByList.get(listIdx) || []).length;
+        const exactCandidates = [];
+        oldWtByGroup.forEach(function (oWt, grp) {
+            if (usedGroups.has(grp)) return;
+            const nWt = newWtByGroup.get(grp);
+            if (nWt && oWt.defs.length === oLen && nWt.defs.length === nLen) {
+                exactCandidates.push(grp);
+            }
+        });
+        if (exactCandidates.length === 1) {
+            scoreGroupIntoList(exactCandidates[0], listIdx);
         }
     }
+
     return wtMergeVotes;
 }
 
@@ -487,12 +719,13 @@ function _vpScoreRefListPair(oRef, nRef, oi, nj, evidence) {
     if (oRef.cleanCiteText && oRef.cleanCiteText === nRef.cleanCiteText) return 1000 + (isInlinePrimaryOwner ? 100 : 0);
     if (oRef.normCiteText && oRef.normCiteText === nRef.normCiteText) return 950 + (isInlinePrimaryOwner ? 100 : 0);
     const tokSim = calculateTokenSimilarityPct(oRef.cleanCiteText, nRef.cleanCiteText);
+    const sameDispNum = oRef.displayNum === nRef.displayNum;
     if (tMatch.primaryOverlap) {
         const inlineBoost = isInlinePrimaryOwner ? 800 : 0;
-        return 500 + tokSim + (oRef.num === nRef.num ? 560 : 0) + inlineBoost;
+        return 500 + tokSim + (sameDispNum ? 560 : 0) + inlineBoost;
     }
     if (tMatch.secondaryOverlap) {
-        return 420 + tokSim + (oRef.num === nRef.num ? 450 : 0) + (isInlinePrimaryOwner ? 600 : 0);
+        return 420 + tokSim + (sameDispNum ? 450 : 0) + (isInlinePrimaryOwner ? 600 : 0);
     }
     if (tokSim >= 65) {
         return 500 + tokSim * 4 + (isInlinePrimaryOwner ? 200 : 0);
@@ -516,7 +749,7 @@ function _vpAlignReferenceLists(oldRefs, newRefs, evidence) {
             const baseScore = _vpScoreRefListPair(oldRefs[i], newRefs[j], i, j, ev);
             if (baseScore > 0) {
                 // Slightly favor pairing earlier original items over redundant later duplicates
-                const tieBias = (n - i) * 0.001 + (oldRefs[i].num === newRefs[j].num ? 0.0001 : 0);
+                const tieBias = (n - i) * 0.001 + (oldRefs[i].displayNum === newRefs[j].displayNum ? 0.0001 : 0);
                 const pairTotal = baseScore + tieBias + dp[(i + 1) * cols + (j + 1)];
                 if (pairTotal > best) best = pairTotal;
             }
@@ -532,7 +765,7 @@ function _vpAlignReferenceLists(oldRefs, newRefs, evidence) {
         const baseScore = _vpScoreRefListPair(oldRefs[i], newRefs[j], i, j, ev);
         const cur = dp[i * cols + j];
         if (baseScore > 0) {
-            const tieBias = (n - i) * 0.001 + (oldRefs[i].num === newRefs[j].num ? 0.0001 : 0);
+            const tieBias = (n - i) * 0.001 + (oldRefs[i].displayNum === newRefs[j].displayNum ? 0.0001 : 0);
             if (Math.abs(cur - (baseScore + tieBias + dp[(i + 1) * cols + (j + 1)])) < 1e-6) {
                 oldToNewIdx[i] = j;
                 newToOldIdx[j] = i;
@@ -600,8 +833,10 @@ function _vpAlignReferenceLists(oldRefs, newRefs, evidence) {
     }
 
     const oldByNum = new Map();
+    const oldByGroupNum = new Map();
     const oldById = new Map();
     const newByNum = new Map();
+    const newByGroupNum = new Map();
     const newById = new Map();
 
     // Evaluate newRefs first (scoped per listIndex) so purple `shifted_up` only highlights
@@ -616,9 +851,8 @@ function _vpAlignReferenceLists(oldRefs, newRefs, evidence) {
         let entry;
         if (matchedOi !== -1) {
             const origOld = oldRefs[matchedOi];
-            const useLocal = item.listIndex > 0 && item.listStart <= 1 && origOld.listStart <= 1;
-            const oldCmpNum = useLocal ? origOld.localNum : origOld.num;
-            const newCmpNum = useLocal ? item.localNum : item.num;
+            const oldCmpNum = origOld.displayNum;
+            const newCmpNum = item.displayNum;
             const delta = newCmpNum - oldCmpNum;
 
             let st = listShiftState.get(item.listIndex);
@@ -705,8 +939,8 @@ function _vpAlignReferenceLists(oldRefs, newRefs, evidence) {
                 oldNum: null,
                 newNum: item.num,
                 displayOldNum: null,
-                displayNewNum: (item.listIndex > 0 && item.listStart <= 1) ? item.localNum : item.num,
-                tooltip: 'अद्यतन/नया सन्दर्भ: [' + item.num + ']',
+                displayNewNum: item.displayNum,
+                tooltip: 'अद्यतन/नया सन्दर्भ: [' + item.displayNum + ']',
                 wasAlsoMerged: item.backlinkCount > 1,
                 contentUpdated: true,
                 isFrontierShift: false,
@@ -714,7 +948,9 @@ function _vpAlignReferenceLists(oldRefs, newRefs, evidence) {
                 isCascadeShift: false
             });
         }
-        newByNum.set(item.num, entry);
+        const nGk = (item.inferredGroup || '') + '::' + item.displayNum;
+        if (!newByGroupNum.has(nGk)) newByGroupNum.set(nGk, entry);
+        if (!newByNum.has(item.displayNum)) newByNum.set(item.displayNum, entry);
         if (item.id) newById.set(item.id, entry);
         return entry;
     });
@@ -742,7 +978,7 @@ function _vpAlignReferenceLists(oldRefs, newRefs, evidence) {
                 status: status,
                 oldNum: item.num,
                 newNum: targetNew.num,
-                displayOldNum: targetNew.displayOldNum,
+                displayOldNum: item.displayNum,
                 displayNewNum: targetNew.displayNewNum,
                 tooltip: targetNew.tooltip,
                 mergedIntoNewNum: null,
@@ -756,7 +992,9 @@ function _vpAlignReferenceLists(oldRefs, newRefs, evidence) {
                 isMergedOld: true,
                 oldNum: item.num,
                 newNum: null,
-                mergedIntoNewNum: (targetNew.displayNewNum !== undefined && targetNew.displayNewNum !== null) ? targetNew.displayNewNum : targetNew.num,
+                displayOldNum: item.displayNum,
+                displayNewNum: null,
+                mergedIntoNewNum: targetNew.displayNewNum,
                 contentUpdated: false
             });
         } else {
@@ -765,11 +1003,15 @@ function _vpAlignReferenceLists(oldRefs, newRefs, evidence) {
                 isMergedOld: false,
                 oldNum: item.num,
                 newNum: null,
+                displayOldNum: item.displayNum,
+                displayNewNum: null,
                 mergedIntoNewNum: null,
                 contentUpdated: false
             });
         }
-        oldByNum.set(item.num, entry);
+        const oGk = (item.inferredGroup || '') + '::' + item.displayNum;
+        if (!oldByGroupNum.has(oGk)) oldByGroupNum.set(oGk, entry);
+        if (!oldByNum.has(item.displayNum)) oldByNum.set(item.displayNum, entry);
         if (item.id) oldById.set(item.id, entry);
         return entry;
     });
@@ -778,8 +1020,10 @@ function _vpAlignReferenceLists(oldRefs, newRefs, evidence) {
         annotatedOldRefs: annotatedOldRefs,
         annotatedNewRefs: annotatedNewRefs,
         oldByNum: oldByNum,
+        oldByGroupNum: oldByGroupNum,
         oldById: oldById,
         newByNum: newByNum,
+        newByGroupNum: newByGroupNum,
         newById: newById,
         shiftedUpRefCount: shiftedUpRefCount,
         cascadeShiftedRefCount: cascadeShiftedRefCount
@@ -811,6 +1055,16 @@ function _vpWrapNodeWithEl(doc, targetEl, tagName, className, titleText, extraAt
     return wrapper;
 }
 
+function _vpResolveSupInfo(meta, byId, byGroupNum, byNum) {
+    if (meta.noteId && byId && byId.has(meta.noteId)) return byId.get(meta.noteId);
+    if (meta.num !== null) {
+        const gk = (meta.group || '') + '::' + meta.num;
+        if (byGroupNum && byGroupNum.has(gk)) return byGroupNum.get(gk);
+        if (byNum && byNum.has(meta.num)) return byNum.get(meta.num);
+    }
+    return null;
+}
+
 function _vpAlignSupTokens(oldMetas, newMetas, alignment) {
     const n = oldMetas.length;
     const m = newMetas.length;
@@ -824,12 +1078,14 @@ function _vpAlignSupTokens(oldMetas, newMetas, alignment) {
     const dp = new Float64Array((n + 1) * cols);
 
     function pairWeight(om, nm) {
-        const oInfo = (om.noteId && alignment.oldById.get(om.noteId)) || (om.num !== null ? alignment.oldByNum.get(om.num) : null);
+        const oInfo = _vpResolveSupInfo(om, alignment.oldById, alignment.oldByGroupNum, alignment.oldByNum);
         if (oInfo) {
-            if (oInfo.newNum !== null && nm.num !== null && oInfo.newNum === nm.num) return 20;
-            if (oInfo.mergedIntoNewNum !== null && nm.num !== null && oInfo.mergedIntoNewNum === nm.num) return 12;
+            const targetDisp = oInfo.displayNewNum !== undefined && oInfo.displayNewNum !== null ? oInfo.displayNewNum : oInfo.newNum;
+            const sameGroup = !nm.group || nm.group === (oInfo.inferredGroup || '');
+            if (sameGroup && targetDisp !== null && nm.num !== null && (targetDisp === nm.num || oInfo.newNum === nm.num)) return 20;
+            if (sameGroup && oInfo.mergedIntoNewNum !== null && nm.num !== null && oInfo.mergedIntoNewNum === nm.num) return 12;
         }
-        if (om.num !== null && nm.num !== null && om.num === nm.num) return 8;
+        if (om.num !== null && nm.num !== null && om.num === nm.num && (om.group || '') === (nm.group || '')) return 8;
         return 1;
     }
 
@@ -897,8 +1153,8 @@ function _vpAnnotateChangedBlockPair(doc, ob, nb, alignment) {
         const om = oldMetas[oi];
         const nm = newMetas[nj];
 
-        const oInfo = (om.noteId && alignment.oldById.get(om.noteId)) || (om.num !== null ? alignment.oldByNum.get(om.num) : null);
-        const nInfo = (nm.noteId && alignment.newById.get(nm.noteId)) || (nm.num !== null ? alignment.newByNum.get(nm.num) : null);
+        const oInfo = _vpResolveSupInfo(om, alignment.oldById, alignment.oldByGroupNum, alignment.oldByNum);
+        const nInfo = _vpResolveSupInfo(nm, alignment.newById, alignment.newByGroupNum, alignment.newByNum);
 
         const oRp = _vpFindAdjacentRpSpan(oSup);
         const nRp = _vpFindAdjacentRpSpan(nSup);
@@ -980,13 +1236,14 @@ function _vpAnnotateChangedBlockPair(doc, ob, nb, alignment) {
     for (let nj = 0; nj < newSups.length; nj++) {
         if (pairedNew.has(nj)) continue;
         const nm = newMetas[nj];
-        const nInfo = (nm.noteId && alignment.newById.get(nm.noteId)) || (nm.num !== null ? alignment.newByNum.get(nm.num) : null);
+        const nInfo = _vpResolveSupInfo(nm, alignment.newById, alignment.newByGroupNum, alignment.newByNum);
+        const dispOld = (nInfo && nInfo.displayOldNum !== undefined && nInfo.displayOldNum !== null) ? nInfo.displayOldNum : (nInfo ? nInfo.oldNum : '');
         if (nInfo && nInfo.status === 'shifted_up') {
-            const tip = nInfo.tooltip || ('नीचे से ऊपर खिसका: [' + nInfo.oldNum + '] → [' + nm.label + ']');
+            const tip = nInfo.tooltip || ('नीचे से ऊपर खिसका: [' + dispOld + '] → [' + nm.label + ']');
             const badge = doc.createElement('span');
             badge.className = 'drm-vdiff-ref-shifted drm-vdiff-inline-shifted';
             badge.setAttribute('title', tip);
-            badge.setAttribute('data-old-num', String(nInfo.oldNum));
+            badge.setAttribute('data-old-num', String(dispOld));
             badge.setAttribute('data-new-num', String(nm.num));
             badge.textContent = '^[' + nm.label + ']';
             if (newSups[nj].parentNode) {
@@ -995,9 +1252,9 @@ function _vpAnnotateChangedBlockPair(doc, ob, nb, alignment) {
             hasShiftUp = true;
             shiftUpCount++;
         } else if (nInfo && nInfo.status === 'cascade_shifted') {
-            const cascadeTip = nInfo.tooltip || ('नीचे से ऊपर खिसका (समान क्रम-समायोजन): [' + nInfo.oldNum + '] → [' + nm.label + ']');
+            const cascadeTip = nInfo.tooltip || ('नीचे से ऊपर खिसका (समान क्रम-समायोजन): [' + dispOld + '] → [' + nm.label + ']');
             _vpWrapNodeWithEl(doc, newSups[nj], 'span', 'drm-vdiff-inline-cascade', cascadeTip, {
-                'data-old-num': nInfo.oldNum,
+                'data-old-num': dispOld,
                 'data-new-num': nm.num
             });
         } else {
@@ -1041,12 +1298,21 @@ function buildVisualDiffAndPreviewHtml(doc, oldHtml, newHtml, opts) {
     const oldBlocks = _vpExtractBodyBlocks(oldRoot);
     const newBlocks = _vpExtractBodyBlocks(newRoot);
 
-    const oldRefs = _vpExtractRefListItems(oldRoot);
-    const newRefs = _vpExtractRefListItems(newRoot);
+    const oldListData = _vpExtractRefListsData(oldRoot);
+    const newListData = _vpExtractRefListsData(newRoot);
+    const oldRefs = oldListData.items;
+    const newRefs = newListData.items;
 
     const matchedBlockPairs = _vpMatchBodyBlocks(oldBlocks, newBlocks);
     const inlineEv = _vpCollectInlineEvidence(matchedBlockPairs, oldRefs, newRefs);
-    const wtMergeVotes = _vpCollectWikitextMergeEvidence(options.oldWikitext, options.newWikitext, oldRefs, newRefs);
+    const wtMergeVotes = _vpCollectWikitextMergeEvidence(
+        options.oldWikitext,
+        options.newWikitext,
+        oldRefs,
+        newRefs,
+        oldListData.listsMeta,
+        newListData.listsMeta
+    );
 
     const alignment = _vpAlignReferenceLists(oldRefs, newRefs, {
         pairVotes: inlineEv.pairVotes,
@@ -1151,75 +1417,112 @@ function buildVisualDiffAndPreviewHtml(doc, oldHtml, newHtml, opts) {
         blocksDiffHtml = '<div class="drm-vdiff-empty-note">मुख्य पाठ के किसी रेंडर अनुच्छेद में दृश्य सन्दर्भ क्रमांक परिवर्तन नहीं मिला।</div>';
     }
 
+    function renderOldRefLi(it) {
+        let cls = '';
+        let badge = '';
+        let extraAttrs = '';
+        const oldAttr = it.displayOldNum !== undefined && it.displayOldNum !== null ? it.displayOldNum : it.oldNum;
+        const dispNum = it.displayNewNum !== undefined && it.displayNewNum !== null ? it.displayNewNum : it.newNum;
+        if (it.hasExplicitValue) {
+            extraAttrs += ' value="' + _vpEscapeHtml(oldAttr) + '"';
+        }
+        if (it.status === 'removed') {
+            cls = 'drm-vdiff-ref-removed';
+            badge = it.mergedIntoNewNum
+                ? ' <span class="drm-vdiff-badge-del">[विलय → ' + _vpEscapeHtml(it.mergedIntoNewNum) + ']</span>'
+                : ' <span class="drm-vdiff-badge-del">[हटाया/एकीकृत]</span>';
+        } else if (it.status === 'shifted_up') {
+            // In original list, keep the whole reference row uncolored and highlight ONLY the `(खिसका: [old] → [new])` tag in purple.
+            cls = 'drm-vdiff-ref-orig-shifted';
+            const escTip = _vpEscapeHtml(it.tooltip || ('नीचे से ऊपर खिसका: [' + oldAttr + '] → [' + dispNum + ']'));
+            extraAttrs += ' title="' + escTip + '" data-old-num="' + _vpEscapeHtml(oldAttr) + '" data-new-num="' + _vpEscapeHtml(dispNum) + '"';
+            badge = ' <span class="drm-vdiff-badge-orig-shift" title="' + escTip + '" data-old-num="' + _vpEscapeHtml(oldAttr) + '" data-new-num="' + _vpEscapeHtml(dispNum) + '">(खिसका: [' + _vpEscapeHtml(oldAttr) + '] → [' + _vpEscapeHtml(dispNum) + '])</span>';
+        } else if (it.status === 'cascade_shifted') {
+            cls = 'drm-vdiff-ref-cascade-item';
+            const escTip = _vpEscapeHtml(it.tooltip || '');
+            extraAttrs += ' title="' + escTip + '" data-old-num="' + _vpEscapeHtml(oldAttr) + '" data-new-num="' + _vpEscapeHtml(dispNum) + '"';
+        }
+        return '<li class="' + cls + '"' + extraAttrs + '>' + it.html + badge + '</li>';
+    }
+
+    function renderNewRefLi(it) {
+        let cls = '';
+        let badge = '';
+        let extraAttrs = '';
+        const dispNum = it.displayNewNum !== undefined && it.displayNewNum !== null ? it.displayNewNum : it.newNum;
+        const oldAttr = it.displayOldNum !== undefined && it.displayOldNum !== null ? it.displayOldNum : it.oldNum;
+        if (it.hasExplicitValue) {
+            extraAttrs += ' value="' + _vpEscapeHtml(dispNum) + '"';
+        }
+        if (it.status === 'shifted_up') {
+            cls = 'drm-vdiff-ref-shifted-item';
+            const escTip = _vpEscapeHtml(it.tooltip);
+            const shiftMsg = 'नीचे से ऊपर खिसका: [' + _vpEscapeHtml(oldAttr) + '] → [' + _vpEscapeHtml(dispNum) + ']';
+            extraAttrs += ' title="' + escTip + '" data-old-num="' + _vpEscapeHtml(oldAttr) + '" data-new-num="' + _vpEscapeHtml(dispNum) + '"';
+            badge = ' <span class="drm-vdiff-badge-shifted drm-vdiff-ref-shifted" title="' + escTip + '" data-old-num="' + _vpEscapeHtml(oldAttr) + '" data-new-num="' + _vpEscapeHtml(dispNum) + '">^[' + _vpEscapeHtml(dispNum) + ']</span>' +
+                ' <small class="drm-vdiff-shift-note">(' + shiftMsg + ')</small>' +
+                (it.contentUpdated ? ' <span class="drm-vdiff-badge-ins">[अद्यतन]</span>' : '') +
+                (it.wasAlsoMerged ? ' <span class="drm-vdiff-badge-ins">[एकीकृत]</span>' : '');
+        } else if (it.status === 'cascade_shifted') {
+            cls = 'drm-vdiff-ref-cascade-item';
+            const escTip = _vpEscapeHtml(it.tooltip);
+            extraAttrs += ' title="' + escTip + '" data-old-num="' + _vpEscapeHtml(oldAttr) + '" data-new-num="' + _vpEscapeHtml(dispNum) + '"';
+        } else if (it.status === 'updated' || it.status === 'merged') {
+            cls = 'drm-vdiff-ref-merged';
+            badge = it.status === 'updated'
+                ? ' <span class="drm-vdiff-badge-ins">[अद्यतन]</span>'
+                : ' <span class="drm-vdiff-badge-ins">[एकीकृत]</span>';
+        }
+        return '<li class="' + cls + '"' + extraAttrs + '>' + it.html + badge + '</li>';
+    }
+
     let refsDiffHtml = '';
     if (oldRefs.length > 0 || newRefs.length > 0) {
+        const listIndexSet = new Set();
+        for (let i = 0; i < annotatedOldRefs.length; i++) listIndexSet.add(annotatedOldRefs[i].listIndex);
+        for (let j = 0; j < annotatedNewRefs.length; j++) listIndexSet.add(annotatedNewRefs[j].listIndex);
+        const allListIndices = Array.from(listIndexSet).sort(function (a, b) { return a - b; });
+
         refsDiffHtml = '<div class="drm-vdiff-section">' +
             '<div class="drm-vdiff-sec-title">२. सन्दर्भ सूची अंतर (पहले: ' + oldRefs.length + ' बनाम अब: ' + newRefs.length + ')</div>' +
-            '<table class="drm-vdiff-table"><thead><tr><th style="width:50%;">मूल सन्दर्भ सूची</th><th style="width:50%;">नई एकीकृत सन्दर्भ सूची</th></tr></thead><tbody><tr>' +
-            '<td class="drm-vdiff-refcol"><ol class="drm-vdiff-reflist">';
+            '<table class="drm-vdiff-table"><thead><tr><th style="width:50%;">मूल सन्दर्भ सूची</th><th style="width:50%;">नई एकीकृत सन्दर्भ सूची</th></tr></thead><tbody>';
 
-        for (let i = 0; i < annotatedOldRefs.length; i++) {
-            const it = annotatedOldRefs[i];
-            let cls = '';
-            let badge = '';
-            let extraAttrs = '';
-            const oldAttr = it.displayOldNum !== undefined && it.displayOldNum !== null ? it.displayOldNum : it.oldNum;
-            const dispNum = it.displayNewNum !== undefined && it.displayNewNum !== null ? it.displayNewNum : it.newNum;
-            if (it.status === 'removed') {
-                cls = 'drm-vdiff-ref-removed';
-                badge = it.mergedIntoNewNum
-                    ? ' <span class="drm-vdiff-badge-del">[विलय → ' + _vpEscapeHtml(it.mergedIntoNewNum) + ']</span>'
-                    : ' <span class="drm-vdiff-badge-del">[हटाया/एकीकृत]</span>';
-            } else if (it.status === 'shifted_up') {
-                // In original list, keep the whole reference row uncolored and highlight ONLY the `(खिसका: [old] → [new])` tag in purple.
-                cls = 'drm-vdiff-ref-orig-shifted';
-                const escTip = _vpEscapeHtml(it.tooltip || ('नीचे से ऊपर खिसका: [' + oldAttr + '] → [' + dispNum + ']'));
-                extraAttrs = ' title="' + escTip + '" data-old-num="' + _vpEscapeHtml(oldAttr) + '" data-new-num="' + _vpEscapeHtml(dispNum) + '"';
-                badge = ' <span class="drm-vdiff-badge-orig-shift" title="' + escTip + '" data-old-num="' + _vpEscapeHtml(oldAttr) + '" data-new-num="' + _vpEscapeHtml(dispNum) + '">(खिसका: [' + _vpEscapeHtml(oldAttr) + '] → [' + _vpEscapeHtml(dispNum) + '])</span>';
-            } else if (it.status === 'cascade_shifted') {
-                cls = 'drm-vdiff-ref-cascade-item';
-                const escTip = _vpEscapeHtml(it.tooltip || '');
-                extraAttrs = ' title="' + escTip + '" data-old-num="' + _vpEscapeHtml(oldAttr) + '" data-new-num="' + _vpEscapeHtml(dispNum) + '"';
-            }
-            refsDiffHtml += '<li class="' + cls + '"' + extraAttrs + '>' + it.html + badge + '</li>';
-        }
-        if (annotatedOldRefs.length === 0) {
-            refsDiffHtml += '<li style="list-style:none; color:#72777d;"><em>(कोई रेंडर सन्दर्भ नहीं)</em></li>';
-        }
-        refsDiffHtml += '</ol></td><td class="drm-vdiff-refcol"><ol class="drm-vdiff-reflist">';
+        for (let liIdx = 0; liIdx < allListIndices.length; liIdx++) {
+            const listId = allListIndices[liIdx];
+            const oldListEntries = annotatedOldRefs.filter(function (it) { return it.listIndex === listId; });
+            const newListEntries = annotatedNewRefs.filter(function (it) { return it.listIndex === listId; });
+            const oldMeta = oldListData.listsMeta[listId] || { listStart: 1, sectionTitle: '', inferredGroup: '' };
+            const newMeta = newListData.listsMeta[listId] || { listStart: 1, sectionTitle: '', inferredGroup: '' };
+            const secTitle = newMeta.sectionTitle || oldMeta.sectionTitle || newMeta.inferredGroup || oldMeta.inferredGroup || '';
 
-        for (let i = 0; i < annotatedNewRefs.length; i++) {
-            const it = annotatedNewRefs[i];
-            let cls = '';
-            let badge = '';
-            let extraAttrs = '';
-            const dispNum = it.displayNewNum !== undefined && it.displayNewNum !== null ? it.displayNewNum : it.newNum;
-            const oldAttr = it.displayOldNum !== undefined && it.displayOldNum !== null ? it.displayOldNum : it.oldNum;
-            if (it.status === 'shifted_up') {
-                cls = 'drm-vdiff-ref-shifted-item';
-                const escTip = _vpEscapeHtml(it.tooltip);
-                const shiftMsg = 'नीचे से ऊपर खिसका: [' + _vpEscapeHtml(oldAttr) + '] → [' + _vpEscapeHtml(dispNum) + ']';
-                extraAttrs = ' title="' + escTip + '" data-old-num="' + _vpEscapeHtml(oldAttr) + '" data-new-num="' + _vpEscapeHtml(dispNum) + '"';
-                badge = ' <span class="drm-vdiff-badge-shifted drm-vdiff-ref-shifted" title="' + escTip + '" data-old-num="' + _vpEscapeHtml(oldAttr) + '" data-new-num="' + _vpEscapeHtml(dispNum) + '">^[' + _vpEscapeHtml(dispNum) + ']</span>' +
-                    ' <small class="drm-vdiff-shift-note">(' + shiftMsg + ')</small>' +
-                    (it.contentUpdated ? ' <span class="drm-vdiff-badge-ins">[अद्यतन]</span>' : '') +
-                    (it.wasAlsoMerged ? ' <span class="drm-vdiff-badge-ins">[एकीकृत]</span>' : '');
-            } else if (it.status === 'cascade_shifted') {
-                cls = 'drm-vdiff-ref-cascade-item';
-                const escTip = _vpEscapeHtml(it.tooltip);
-                extraAttrs = ' title="' + escTip + '" data-old-num="' + _vpEscapeHtml(oldAttr) + '" data-new-num="' + _vpEscapeHtml(dispNum) + '"';
-            } else if (it.status === 'updated' || it.status === 'merged') {
-                cls = 'drm-vdiff-ref-merged';
-                badge = it.status === 'updated'
-                    ? ' <span class="drm-vdiff-badge-ins">[अद्यतन]</span>'
-                    : ' <span class="drm-vdiff-badge-ins">[एकीकृत]</span>';
+            if (allListIndices.length > 1) {
+                const labelSuffix = secTitle ? (' (' + _vpEscapeHtml(secTitle) + ')') : '';
+                refsDiffHtml += '<tr><th colspan="2" class="drm-vdiff-list-subhdr">सूची ' + (liIdx + 1) + labelSuffix +
+                    ' — पहले: ' + oldListEntries.length + ' बनाम अब: ' + newListEntries.length + '</th></tr>';
             }
-            refsDiffHtml += '<li class="' + cls + '"' + extraAttrs + '>' + it.html + badge + '</li>';
+
+            const oldStartAttr = oldMeta.listStart > 1 ? (' start="' + _vpEscapeHtml(oldMeta.listStart) + '"') : '';
+            const newStartAttr = newMeta.listStart > 1 ? (' start="' + _vpEscapeHtml(newMeta.listStart) + '"') : '';
+
+            refsDiffHtml += '<tr><td class="drm-vdiff-refcol"><ol class="drm-vdiff-reflist"' + oldStartAttr + '>';
+            if (oldListEntries.length > 0) {
+                for (let k = 0; k < oldListEntries.length; k++) {
+                    refsDiffHtml += renderOldRefLi(oldListEntries[k]);
+                }
+            } else {
+                refsDiffHtml += '<li style="list-style:none; color:#72777d;"><em>(कोई रेंडर सन्दर्भ नहीं)</em></li>';
+            }
+            refsDiffHtml += '</ol></td><td class="drm-vdiff-refcol"><ol class="drm-vdiff-reflist"' + newStartAttr + '>';
+            if (newListEntries.length > 0) {
+                for (let k = 0; k < newListEntries.length; k++) {
+                    refsDiffHtml += renderNewRefLi(newListEntries[k]);
+                }
+            } else {
+                refsDiffHtml += '<li style="list-style:none; color:#72777d;"><em>(कोई रेंडर सन्दर्भ नहीं)</em></li>';
+            }
+            refsDiffHtml += '</ol></td></tr>';
         }
-        if (annotatedNewRefs.length === 0) {
-            refsDiffHtml += '<li style="list-style:none; color:#72777d;"><em>(कोई रेंडर सन्दर्भ नहीं)</em></li>';
-        }
-        refsDiffHtml += '</ol></td></tr></tbody></table></div>';
+        refsDiffHtml += '</tbody></table></div>';
     }
 
     // Panel 2: Full side-by-side / toggled WYSIWYG preview of the updated parsed article
@@ -1277,6 +1580,7 @@ const VISUAL_PREVIEW_CSS =
     '.drm-vdiff-shift-subbar { background:#f3e8ff; color:#5b21b6; border-top:1px solid #d8b4fe; border-bottom:1px solid #d8b4fe; padding:4px 10px; font-size:11.5px; font-weight:bold; }' +
     '.drm-vdiff-table { width:100%; max-width:100%; border-collapse:collapse; table-layout:fixed; word-wrap:break-word; overflow-wrap:anywhere; font-size:12.5px; box-sizing:border-box; }' +
     '.drm-vdiff-table th { background:#f8f9fa; padding:5px 8px; border:1px solid #eaecf0; text-align:left; font-size:11.5px; overflow-wrap:anywhere; word-wrap:break-word; min-width:0; }' +
+    '.drm-vdiff-list-subhdr { background:#eef2f6 !important; color:#202122; font-size:11.5px !important; text-align:left !important; border-top:2px solid #c8ccd1 !important; }' +
     '.drm-vdiff-table td { padding:7px 9px; border:1px solid #eaecf0; vertical-align:top; line-height:1.5; overflow-wrap:anywhere; word-wrap:break-word; min-width:0; }' +
     '.drm-vdiff-table a[href], .drm-vdiff-table code, .drm-vdiff-full-article a[href], .drm-vdiff-full-article code { overflow-wrap:anywhere; word-break:break-word; }' +
     '.drm-vdiff-cell-old { background:#fff8f8; }' +

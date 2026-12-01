@@ -987,3 +987,98 @@ test('v6.7 VisualPreview: resolves exact [विलय → N] target across 50+ 
     const removedGuard = host.querySelector('.drm-vdiff-ref-removed');
     assert.ok(removedGuard && removedGuard.textContent.includes('[विलय → 2]'), 'Disjoint primary URL conflict must never allow fuzzy fallback to point [50] to vol1 (#1)');
 });
+
+test('v6.8 VisualPreview: renders separate per-list <ol>s, preserves list offsets & wikitext evidence across multi-list/collapsed refs, and avoids off-by-N badge numbers', () => {
+    const dom = new JSDOM('<!DOCTYPE html><html><body><div id="host"></div></body></html>');
+    const doc = dom.window.document;
+
+    // Reproduce exact user scenario: List 0 (टिप्पणियाँ) has 4 notes [1..4], List 1 (सन्दर्भ) has refs [1..9]
+    // Previously concatenating both lists into one <ol> placed List 1 item #6 at row 10, item #7 at row 11, item #8 at row 12!
+    const oldNotesHtml = [1, 2, 3, 4].map((n) => `<li id="cite_note-tip-${n}"><span class="reference-text">टिप्पणी ${n}</span></li>`).join('');
+    const newNotesHtml = oldNotesHtml;
+
+    const oldMainLis = [];
+    const newMainLis = [];
+    const oldWt = [];
+    const newWt = [];
+
+    for (let n = 1; n <= 4; n++) {
+        oldWt.push(`टिप्पणी वाक्य ${n}<ref group="टिप्पणी">टिप्पणी ${n}</ref>`);
+        newWt.push(`टिप्पणी वाक्य ${n}<ref group="टिप्पणी">टिप्पणी ${n}</ref>`);
+    }
+
+    for (let k = 1; k <= 9; k++) {
+        if (k === 6) {
+            oldMainLis.push(`<li id="cite_note-m6"><span class="reference-text">Main Source Six <a href="https://six.example.org/doc">six</a></span></li>`);
+            newMainLis.push(`<li id="cite_note-m6"><span class="reference-text">Main Source Six Canonical <a href="https://six.example.org/doc">six</a></span></li>`);
+            oldWt.push(`अन्य मुख्य तथ्य<ref name="SrcSix">{{Cite web|url=https://six.example.org/doc|title=Main Source Six}}</ref>`);
+            newWt.push(`अन्य मुख्य तथ्य<ref name="SrcSix">{{Cite web|url=https://six.example.org/doc|title=Main Source Six Canonical}}</ref>`);
+        } else if (k === 7) {
+            // Item #7 merges into #6 (even with paraphrased linkless text in HTML + collapsed [6][7]->[6])
+            oldMainLis.push(`<li id="cite_note-m7"><span class="reference-text">Unrelated-looking text six</span></li>`);
+            oldWt.push(`यह तथ्य भी पहले जैसा<ref>{{Cite web|url=https://six.example.org/doc|title=Duplicate Six}}</ref>`);
+            newWt.push(`यह तथ्य भी पहले जैसा<ref name="SrcSix" />`);
+        } else if (k === 8) {
+            const newK = 7;
+            oldMainLis.push(`<li id="cite_note-m8"><span class="reference-text">Unique Source Eight <a href="https://u.example/8">8</a></span></li>`);
+            newMainLis.push(`<li id="cite_note-m8"><span class="reference-text">Unique Source Eight <a href="https://u.example/8">8</a></span></li>`);
+            oldWt.push(`आठवाँ तथ्य<ref>https://u.example/8</ref>`);
+            newWt.push(`आठवाँ तथ्य<ref>https://u.example/8</ref>`);
+            void newK;
+        } else {
+            oldMainLis.push(`<li id="cite_note-m${k}"><span class="reference-text">Unique Source ${k} <a href="https://u.example/${k}">${k}</a></span></li>`);
+            newMainLis.push(`<li id="cite_note-m${k}"><span class="reference-text">Unique Source ${k} <a href="https://u.example/${k}">${k}</a></span></li>`);
+            oldWt.push(`मुख्य तथ्य ${k}<ref>https://u.example/${k}</ref>`);
+            newWt.push(`मुख्य तथ्य ${k}<ref>https://u.example/${k}</ref>`);
+        }
+    }
+
+    const oldBody = [
+        '<div class="mw-heading"><h2>टिप्पणियाँ</h2></div><div class="reflist"><ol class="references">', oldNotesHtml, '</ol></div>',
+        '<p>टिप्पणी<sup class="reference"><a href="#cite_note-tip-1">[टिप्पणी 1]</a></sup></p>',
+        '<p>दावा छह व सात<sup class="reference"><a href="#cite_note-m6">[6]</a></sup><sup class="reference"><a href="#cite_note-m7">[7]</a></sup> तथा दावा आठ<sup class="reference"><a href="#cite_note-m8">[8]</a></sup>।</p>',
+        '<div class="mw-heading"><h2>सन्दर्भ</h2></div><div class="reflist"><ol class="references">', oldMainLis.join(''), '</ol></div>'
+    ].join('');
+
+    const newBody = [
+        '<div class="mw-heading"><h2>टिप्पणियाँ</h2></div><div class="reflist"><ol class="references">', newNotesHtml, '</ol></div>',
+        '<p>टिप्पणी<sup class="reference"><a href="#cite_note-tip-1">[टिप्पणी 1]</a></sup></p>',
+        '<p>दावा छह व सात<sup class="reference"><a href="#cite_note-m6">[6]</a></sup> तथा दावा आठ<sup class="reference"><a href="#cite_note-m8">[7]</a></sup>।</p>',
+        '<div class="mw-heading"><h2>सन्दर्भ</h2></div><div class="reflist"><ol class="references">', newMainLis.join(''), '</ol></div>'
+    ].join('');
+
+    const host = doc.getElementById('host');
+    host.innerHTML = buildVisualDiffAndPreviewHtml(doc, `<div class="mw-parser-output">${oldBody}</div>`, `<div class="mw-parser-output">${newBody}</div>`, {
+        oldWikitext: oldWt.join('\n'),
+        newWikitext: newWt.join('\n')
+    });
+
+    // Separate <ol class="drm-vdiff-reflist"> per list section (2 lists × 2 columns = 4 <ol>s)
+    const diffOls = Array.from(host.querySelectorAll('ol.drm-vdiff-reflist'));
+    assert.equal(diffOls.length, 4, 'Each listIndex must render in its own <ol> so numbers never shift by prior list counts');
+    assert.equal(diffOls[0].children.length, 4, 'Old list 0 holds 4 notes');
+    assert.equal(diffOls[2].children.length, 9, 'Old list 1 holds 9 main refs starting at 1');
+    assert.equal(diffOls[3].children.length, 8, 'New list 1 holds 8 main refs starting at 1');
+
+    // Old List 1 item #7 (index 6 in diffOls[2]) merged into #6 in List 1 (index 5 in diffOls[3])
+    const removedLi = diffOls[2].children[6];
+    assert.ok(removedLi.classList.contains('drm-vdiff-ref-removed'));
+    assert.ok(removedLi.textContent.includes('[विलय → 6]'), 'Merged List 1 #7 must say [विलय → 6] matching index 5 (6th item) of new List 1 <ol>');
+
+    // Old List 1 item #8 (index 7 in diffOls[2]) shifted to new List 1 item #7 (index 6 in diffOls[3])
+    const oldShiftLi = diffOls[2].children[7];
+    const newShiftLi = diffOls[3].children[6];
+    assert.ok(oldShiftLi.textContent.includes('(खिसका: [8] → [7])'));
+    assert.ok(newShiftLi.classList.contains('drm-vdiff-ref-shifted-item'));
+    assert.ok(newShiftLi.textContent.includes('^[7]') && newShiftLi.textContent.includes('(नीचे से ऊपर खिसका: [8] → [7])'));
+
+    // Also verify start="5" / value="10" preservation
+    const startHtmlOld = '<div class="mw-parser-output"><ol class="references" start="5"><li id="a">Ref A</li><li id="b" value="10">Ref B</li></ol></div>';
+    const startHtmlNew = '<div class="mw-parser-output"><ol class="references" start="5"><li id="b" value="9">Ref B</li></ol></div>';
+    host.innerHTML = buildVisualDiffAndPreviewHtml(doc, startHtmlOld, startHtmlNew, {});
+    const startOls = Array.from(host.querySelectorAll('ol.drm-vdiff-reflist'));
+    assert.equal(startOls[0].getAttribute('start'), '5');
+    assert.equal(startOls[1].getAttribute('start'), '5');
+    assert.ok(startOls[1].children[0].textContent.includes('(नीचे से ऊपर खिसका: [10] → [9])'));
+    assert.equal(startOls[1].children[0].getAttribute('value'), '9');
+});
