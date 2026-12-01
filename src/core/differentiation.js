@@ -1079,7 +1079,8 @@ function extractDomDifferentiatingKey(targetKeyOrUrl, refObj) {
         if (qt) diffs.push('q:' + qt);
     }
 
-    const quotedTitles = _extractQuotedSegments(text);
+    const quoteSourceText = (typeof refObj.quoteCheckText === 'string') ? refObj.quoteCheckText : text;
+    const quotedTitles = _extractQuotedSegments(quoteSourceText);
     if (quotedTitles) {
         diffs.push('quoted:' + quotedTitles);
     }
@@ -1137,7 +1138,8 @@ function areIntentionallyDifferentCitations(targetKey, refs) {
     }
 
     const quotedTitles = refs.map(function (ref) {
-        return _extractQuotedSegments(String(ref.text || ''));
+        const qSrc = (ref && typeof ref.quoteCheckText === 'string') ? ref.quoteCheckText : String((ref && ref.text) || '');
+        return _extractQuotedSegments(qSrc);
     });
     if (quotedTitles.some(function (t) { return t !== ''; }) && new Set(quotedTitles).size > 1) {
         return true;

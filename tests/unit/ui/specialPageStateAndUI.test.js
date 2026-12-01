@@ -581,19 +581,41 @@ test('v6.5 VisualPreview & SpecialPageUI: highlights shifted-up refs in purple w
     assert.ok(delInline && delInline.textContent.includes('[3]'));
     assert.ok(addInline && addInline.textContent.includes('[1]'));
 
-    // Shifted-up citations [4]->[3] and [5]->[4] are visible inline with purple class, ^ badge, and tooltip
+    // Frontier shift [4]->[3] is visible inline with purple class, ^ badge, and tooltip,
+    // while contiguous uniform cascade [5]->[4] stays normal with hover tooltip (not purple or fake red/green).
     const inlineShifts = Array.from(host.querySelectorAll('.drm-vdiff-inline-shifted'));
-    assert.equal(inlineShifts.length, 2);
+    assert.equal(inlineShifts.length, 1);
     assert.equal(inlineShifts[0].textContent, '^[3]');
     assert.equal(inlineShifts[0].getAttribute('title'), 'नीचे से ऊपर खिसका: [4] → [3]');
-    assert.equal(inlineShifts[1].textContent, '^[4]');
-    assert.equal(inlineShifts[1].getAttribute('title'), 'नीचे से ऊपर खिसका: [5] → [4]');
 
-    // Shifted-up items in Section 2 reference list also show purple row + ^[num] badge + tooltip
+    const inlineCascades = Array.from(host.querySelectorAll('.drm-vdiff-inline-cascade'));
+    assert.equal(inlineCascades.length, 1);
+    assert.equal(inlineCascades[0].textContent, '[4]');
+    assert.match(inlineCascades[0].getAttribute('title'), /\[5\] → \[4\]/);
+
+    // Section 2 Left (original) list shows ONLY purple `(खिसका: [4] → [3])` badge (NOT whole-row purple),
+    // while Section 2 Right (new) list makes the entire [4]->[3] reference purple with `(नीचे से ऊपर खिसका: [4] → [3])`.
+    const origShiftBadges = Array.from(host.querySelectorAll('.drm-vdiff-badge-orig-shift'));
+    assert.equal(origShiftBadges.length, 1);
+    assert.equal(origShiftBadges[0].textContent, '(खिसका: [4] → [3])');
+    const origShiftRow = origShiftBadges[0].closest('li');
+    assert.ok(origShiftRow && origShiftRow.classList.contains('drm-vdiff-ref-orig-shifted'));
+    assert.equal(origShiftRow.classList.contains('drm-vdiff-ref-shifted-item'), false);
+    assert.ok(VISUAL_PREVIEW_CSS.includes('.drm-vdiff-badge-orig-shift') && VISUAL_PREVIEW_CSS.includes('.drm-vdiff-ref-orig-shifted { background:transparent;'));
+
     const listShifts = Array.from(host.querySelectorAll('.drm-vdiff-ref-shifted-item'));
-    assert.equal(listShifts.length, 2);
-    assert.equal(listShifts[1].getAttribute('title'), 'नीचे से ऊपर खिसका: [5] → [4]');
-    assert.ok(listShifts[1].querySelector('.drm-vdiff-badge-shifted').textContent.includes('^[4]'));
+    assert.equal(listShifts.length, 1);
+    assert.equal(listShifts[0].getAttribute('title'), 'नीचे से ऊपर खिसका: [4] → [3]');
+    assert.ok(listShifts[0].querySelector('.drm-vdiff-badge-shifted').textContent.includes('^[3]'));
+    assert.ok(listShifts[0].textContent.includes('(नीचे से ऊपर खिसका: [4] → [3])'));
+
+    const listCascades = Array.from(host.querySelectorAll('.drm-vdiff-ref-cascade-item'));
+    assert.equal(listCascades.length, 2);
+    for (const li of listCascades) {
+        assert.match(li.getAttribute('title'), /\[5\] → \[4\]/);
+        assert.equal(li.querySelector('.drm-vdiff-badge-shifted'), null);
+        assert.equal(li.querySelector('.drm-vdiff-badge-orig-shift'), null);
+    }
 
     // SpecialPageUI Fix Mode shows canonical upgrade & enriched field badges
     const uiDom = new JSDOM('<!DOCTYPE html><html><body><h1 id="firstHeading"></h1><div id="mw-content-text"></div></body></html>', {
@@ -644,4 +666,324 @@ test('v6.5 VisualPreview & SpecialPageUI: highlights shifted-up refs in purple w
     assert.ok(uiDoc.querySelector('.drm-canonical-badge'), 'Must display canonical selection badge in Fix Mode details');
     assert.ok(uiDoc.querySelector('.drm-enriched-badge'), 'Must display metadata enrichment badge in Fix Mode details');
     assert.match(uiDoc.querySelector('.drm-enriched-badge').textContent, /date.*archive-url/);
+});
+
+test('v6.6 VisualPreview: highlights only step-change frontiers and direct-edited shifts in purple while keeping cascades normal with tooltips & isolating multi-list numbering', () => {
+    const dom = new JSDOM('<!DOCTYPE html><html><body><div id="host"></div></body></html>');
+    const doc = dom.window.document;
+
+    const oldHtml = [
+        '<div class="mw-parser-output">',
+        '<p>अ<sup class="reference"><a href="#cite_note-1">[1]</a></sup> ब<sup class="reference"><a href="#cite_note-2">[2]</a></sup></p>',
+        '<p>स<sup class="reference"><a href="#cite_note-3">[3]</a></sup></p>',
+        '<p>द<sup class="reference"><a href="#cite_note-4">[4]</a></sup></p>',
+        '<p>ई<sup class="reference"><a href="#cite_note-5">[5]</a></sup></p>',
+        '<p>फ<sup class="reference"><a href="#cite_note-6">[6]</a></sup></p>',
+        '<p>ग<sup class="reference"><a href="#cite_note-7">[7]</a></sup></p>',
+        '<p>ह<sup class="reference"><a href="#cite_note-8">[8]</a></sup></p>',
+        '<p>ज<sup class="reference"><a href="#cite_note-9">[9]</a></sup></p>',
+        '<p>क<sup class="reference"><a href="#cite_note-10">[10]</a></sup></p>',
+        '<p>ल<sup class="reference"><a href="#cite_note-11">[11]</a></sup></p>',
+        '<p>म<sup class="reference"><a href="#cite_note-12">[12]</a></sup></p>',
+        '<p>न<sup class="reference"><a href="#cite_note-13">[13]</a></sup></p>',
+        '<ol class="references">',
+        '<li id="cite_note-1"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://a.example/1">स्रोत अ</a></span></li>',
+        '<li id="cite_note-2"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://a.example/1">स्रोत अ</a></span></li>',
+        '<li id="cite_note-3"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://b.example/3">स्रोत ब</a></span></li>',
+        '<li id="cite_note-4"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://c.example/4">स्रोत स</a></span></li>',
+        '<li id="cite_note-5"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://d.example/5">https://d.example/5</a></span></li>',
+        '<li id="cite_note-6"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://e.example/6">स्रोत ई</a></span></li>',
+        '<li id="cite_note-7"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://f.example/7">स्रोत फ</a></span></li>',
+        '<li id="cite_note-8"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://g.example/8">स्रोत ग</a></span></li>',
+        '<li id="cite_note-9"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://h.example/9">स्रोत ह</a></span></li>',
+        '<li id="cite_note-10"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://d.example/5">स्रोत द पूर्ण विवरण व तिथि</a></span></li>',
+        '<li id="cite_note-11"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://i.example/11">स्रोत ल</a></span></li>',
+        '<li id="cite_note-12"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://j.example/12">स्रोत म</a></span></li>',
+        '<li id="cite_note-13"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://k.example/13">स्रोत न</a></span></li>',
+        '</ol></div>'
+    ].join('');
+
+    const newHtml = [
+        '<div class="mw-parser-output">',
+        '<p>अ<sup class="reference"><a href="#cite_note-a">[1]</a></sup> ब<sup class="reference"><a href="#cite_note-a">[1]</a></sup></p>',
+        '<p>स<sup class="reference"><a href="#cite_note-3">[2]</a></sup></p>',
+        '<p>द<sup class="reference"><a href="#cite_note-4">[3]</a></sup></p>',
+        '<p>ई<sup class="reference"><a href="#cite_note-d">[4]</a></sup></p>',
+        '<p>फ<sup class="reference"><a href="#cite_note-6">[5]</a></sup></p>',
+        '<p>ग<sup class="reference"><a href="#cite_note-7">[6]</a></sup></p>',
+        '<p>ह<sup class="reference"><a href="#cite_note-8">[7]</a></sup></p>',
+        '<p>ज<sup class="reference"><a href="#cite_note-9">[8]</a></sup></p>',
+        '<p>क<sup class="reference"><a href="#cite_note-d">[4]</a></sup></p>',
+        '<p>ल<sup class="reference"><a href="#cite_note-11">[9]</a></sup></p>',
+        '<p>म<sup class="reference"><a href="#cite_note-12">[10]</a></sup></p>',
+        '<p>न<sup class="reference"><a href="#cite_note-13">[11]</a></sup></p>',
+        '<ol class="references">',
+        '<li id="cite_note-a"><span class="mw-cite-backlink"><a>↑</a> <a>^</a></span> <span class="reference-text"><a href="https://a.example/1">स्रोत अ</a></span></li>',
+        '<li id="cite_note-3"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://b.example/3">स्रोत ब</a></span></li>',
+        '<li id="cite_note-4"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://c.example/4">स्रोत स</a></span></li>',
+        '<li id="cite_note-d"><span class="mw-cite-backlink"><a>↑</a> <a>^</a></span> <span class="reference-text"><a href="https://d.example/5">स्रोत द पूर्ण विवरण व तिथि</a></span></li>',
+        '<li id="cite_note-6"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://e.example/6">स्रोत ई</a></span></li>',
+        '<li id="cite_note-7"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://f.example/7">स्रोत फ</a></span></li>',
+        '<li id="cite_note-8"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://g.example/8">स्रोत ग</a></span></li>',
+        '<li id="cite_note-9"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://h.example/9">स्रोत ह</a></span></li>',
+        '<li id="cite_note-11"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://i.example/11">स्रोत ल</a></span></li>',
+        '<li id="cite_note-12"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://j.example/12">स्रोत म</a></span></li>',
+        '<li id="cite_note-13"><span class="mw-cite-backlink"><a>↑</a></span> <span class="reference-text"><a href="https://k.example/13">स्रोत न</a></span></li>',
+        '</ol></div>'
+    ].join('');
+
+    const host = doc.getElementById('host');
+    host.innerHTML = buildVisualDiffAndPreviewHtml(doc, oldHtml, newHtml, {});
+
+    // Out of 11 surviving refs: only [3]->[2] (Frontier #1), [5]->[4] (Direct-edited/canonical),
+    // and [11]->[9] (Frontier #2) are purple; the 7 uniform cascade refs stay normal.
+    const inlineShifts = Array.from(host.querySelectorAll('.drm-vdiff-inline-shifted')).map((el) => el.textContent);
+    assert.deepEqual(inlineShifts, ['^[2]', '^[4]', '^[9]']);
+
+    const origShiftBadges = Array.from(host.querySelectorAll('.drm-vdiff-badge-orig-shift')).map((el) => el.textContent);
+    assert.deepEqual(origShiftBadges, ['(खिसका: [3] → [2])', '(खिसका: [5] → [4])', '(खिसका: [11] → [9])']);
+    const origShiftRows = Array.from(host.querySelectorAll('.drm-vdiff-ref-orig-shifted'));
+    assert.equal(origShiftRows.length, 3);
+    for (const li of origShiftRows) {
+        assert.equal(li.classList.contains('drm-vdiff-ref-shifted-item'), false);
+    }
+
+    const listShifts = Array.from(host.querySelectorAll('.drm-vdiff-ref-shifted-item'));
+    assert.equal(listShifts.length, 3);
+    assert.ok(listShifts[0].textContent.includes('(नीचे से ऊपर खिसका: [3] → [2])'));
+    assert.ok(listShifts[1].textContent.includes('(नीचे से ऊपर खिसका: [5] → [4])'));
+    assert.ok(listShifts[1].textContent.includes('[अद्यतन]') && listShifts[1].textContent.includes('[एकीकृत]'));
+    assert.ok(listShifts[2].textContent.includes('(नीचे से ऊपर खिसका: [11] → [9])'));
+
+    const listCascades = Array.from(host.querySelectorAll('.drm-vdiff-ref-cascade-item'));
+    assert.equal(listCascades.length, 14);
+    for (const li of listCascades) {
+        assert.match(li.getAttribute('title'), /→/);
+        assert.equal(li.querySelector('.drm-vdiff-badge-shifted'), null);
+        assert.equal(li.querySelector('.drm-vdiff-badge-orig-shift'), null);
+    }
+
+    // Cascade-only paragraphs collapse inside <details> instead of turning into red/green or purple rows
+    const inlineCascades = Array.from(host.querySelectorAll('.drm-vdiff-inline-cascade'));
+    assert.equal(inlineCascades.length, 7);
+    assert.equal(host.querySelectorAll('.drm-vdiff-inline-del').length, 2, 'Only merged [2] and [10] should be red');
+    assert.equal(host.querySelectorAll('.drm-vdiff-inline-add').length, 2, 'Only merged replacements should be green');
+    assert.match(host.querySelector('.drm-vdiff-stats').textContent, /ऊपर खिसके \(\^\):\s*3.*क्रम-समायोजित:\s*7/);
+
+    // Multi-list isolation: shrinking list 0 (notes) must not paint list 1 (references) purple
+    const multiOld = [
+        '<div class="mw-parser-output">',
+        '<p>टिप्पणी क<sup class="reference"><a href="#cite_note-n1">[1]</a></sup> व ख<sup class="reference"><a href="#cite_note-n2">[2]</a></sup> व सन्दर्भ<sup class="reference"><a href="#cite_note-r1">[1]</a></sup><sup class="reference"><a href="#cite_note-r2">[2]</a></sup></p>',
+        '<ol class="references">',
+        '<li id="cite_note-n1"><span class="reference-text"><a href="https://n.example/1">टिप्पणी स्रोत</a></span></li>',
+        '<li id="cite_note-n2"><span class="reference-text"><a href="https://n.example/1">टिप्पणी स्रोत</a></span></li>',
+        '</ol>',
+        '<ol class="references">',
+        '<li id="cite_note-r1"><span class="reference-text"><a href="https://r.example/1">मुख्य स्रोत १</a></span></li>',
+        '<li id="cite_note-r2"><span class="reference-text"><a href="https://r.example/2">मुख्य स्रोत २</a></span></li>',
+        '</ol></div>'
+    ].join('');
+    const multiNew = [
+        '<div class="mw-parser-output">',
+        '<p>टिप्पणी क<sup class="reference"><a href="#cite_note-n1">[1]</a></sup> व ख<sup class="reference"><a href="#cite_note-n1">[1]</a></sup> व सन्दर्भ<sup class="reference"><a href="#cite_note-r1">[1]</a></sup><sup class="reference"><a href="#cite_note-r2">[2]</a></sup></p>',
+        '<ol class="references">',
+        '<li id="cite_note-n1"><span class="reference-text"><a href="https://n.example/1">टिप्पणी स्रोत</a></span></li>',
+        '</ol>',
+        '<ol class="references">',
+        '<li id="cite_note-r1"><span class="reference-text"><a href="https://r.example/1">मुख्य स्रोत १</a></span></li>',
+        '<li id="cite_note-r2"><span class="reference-text"><a href="https://r.example/2">मुख्य स्रोत २</a></span></li>',
+        '</ol></div>'
+    ].join('');
+    host.innerHTML = buildVisualDiffAndPreviewHtml(doc, multiOld, multiNew, {});
+    assert.equal(host.querySelectorAll('.drm-vdiff-ref-shifted-item').length, 0);
+    assert.equal(host.querySelectorAll('.drm-vdiff-inline-shifted').length, 0);
+});
+
+test('SpecialPageUI details table wraps very long unbroken URLs without truncating them or widening the table', async () => {
+    const longUrl = 'https://archive.example.org/details/dr-bhimrao-ramji-ambedkar-untouchables-long-archive-slug-' +
+        'segment-'.repeat(28) + 'end/page/n76/mode/2up?view=theater&q=longqueryparameterwithoutanyspacesatall';
+    assert.ok(longUrl.length > 300);
+
+    const dom = new JSDOM('<!DOCTYPE html><html><body><h1 id="firstHeading"></h1><div id="mw-content-text"></div></body></html>', {
+        url: 'https://hi.wikipedia.org/wiki/Special:BlankPage/DupRef'
+    });
+    const doc = dom.window.document;
+    const $j = createMiniJQuery(doc);
+    let capturedCss = '';
+
+    const mockMw = {
+        config: { get: (k) => (k === 'wgUserName' ? 'Vikram' : null) },
+        util: {
+            addCSS(css) { capturedCss += String(css || ''); },
+            getUrl: (t) => '/wiki/' + encodeURIComponent(t),
+            getParamValue: () => null
+        },
+        html: { escape: (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') },
+        loader: { load() {} },
+        notify() {},
+        Api: function () {
+            return {
+                get(params) {
+                    if (params.action === 'parse') {
+                        return Promise.resolve({
+                            parse: {
+                                title: params.page,
+                                categories: [],
+                                text: '<ol class="references">' +
+                                    '<li id="l1"><span class="reference-text"><a href="' + longUrl + '">' + longUrl + '</a></span></li>' +
+                                    '<li id="l2"><span class="reference-text"><a href="' + longUrl + '">' + longUrl + '</a></span></li>' +
+                                    '</ol>'
+                            }
+                        });
+                    }
+                    return Promise.resolve({
+                        query: {
+                            pages: [{
+                                title: 'LongUrlFixPage',
+                                revisions: [{
+                                    revid: 400,
+                                    timestamp: '2026-11-29T14:00:00Z',
+                                    slots: {
+                                        main: {
+                                            content: 'वाक्य १<ref>{{cite web|url=' + longUrl + '|title=Long Title}}</ref> ' +
+                                                'वाक्य २<ref>{{cite web|url=' + longUrl + '|title=Long Title}}</ref>'
+                                        }
+                                    }
+                                }]
+                            }]
+                        }
+                    });
+                },
+                postWithToken: () => Promise.resolve({ edit: { result: 'Success' } })
+            };
+        }
+    };
+
+    initUnifiedDupRefUI('scan', { window: dom.window, document: doc, mw: mockMw, jQuery: $j });
+
+    // Verify fixed table layout & non-truncating URL wrap CSS
+    assert.ok(capturedCss.includes('.drm-results-table-wrap'), 'Table must have an overflow-safe wrapper');
+    assert.ok(capturedCss.includes('.drm-results-table') && capturedCss.includes('table-layout:fixed'), 'Details table must enforce fixed layout');
+    assert.ok(capturedCss.includes('.drm-detail-url') && capturedCss.includes('word-break:break-all') && capturedCss.includes('overflow-wrap:anywhere'));
+    const tbl = doc.querySelector('table.drm-results-table');
+    assert.ok(tbl && tbl.closest('.drm-results-table-wrap'), 'Results table must be inside .drm-results-table-wrap');
+    assert.equal(tbl.style.tableLayout, 'fixed');
+
+    // Scan mode renders 100% full unbroken URL inside wrapping .drm-detail-url link
+    $j('#drm-input-a').val('LongUrlScanPage');
+    $j('#drm-scan-start-btn').trigger('click');
+    await flushAsync();
+    const scanUrlEl = doc.querySelector('.drm-results-details-cell a.drm-detail-url');
+    assert.ok(scanUrlEl, 'Scan mode details cell must render .drm-detail-url');
+    assert.equal(scanUrlEl.textContent, longUrl, 'Full URL must NOT be truncated in Scan mode');
+
+    // Fix mode renders 100% full unbroken URL inside wrapping .drm-detail-url span
+    $j('#drm-tab-fix').trigger('click');
+    $j('#drm-input-a').val('LongUrlFixPage');
+    $j('#drm-fix-op-mode').val('review');
+    $j('#drm-fix-start-btn').trigger('click');
+    await flushAsync();
+    const fixUrlEl = doc.querySelector('.drm-results-details-cell span.drm-detail-url');
+    assert.ok(fixUrlEl, 'Fix mode details cell must wrap URL in span.drm-detail-url');
+    assert.equal(fixUrlEl.textContent, longUrl, 'Full URL must NOT be truncated in Fix mode');
+});
+
+test('v6.7 VisualPreview: resolves exact [विलय → N] target across 50+ references without false low-index collisions or bare-to-canonical inversions', () => {
+    const dom = new JSDOM('<!DOCTYPE html><html><body><div id="host"></div></body></html>');
+    const doc = dom.window.document;
+
+    // Construct 52-ref HTML + wikitext where ref #4 is a series book sharing boilerplate/Wikipedia/Books links,
+    // ref #18 is another book enriched by ref #50 (which merges into #18, NOT #4!),
+    // and bare ref #51 is canonicalized by rich ref #52 at the tail (so #52 merges -> #50, NOT backwards!).
+    const oldParas = [];
+    const newParas = [];
+    const oldLis = [];
+    const newLis = [];
+    const oldWtParts = [];
+    const newWtParts = [];
+
+    for (let k = 1; k <= 52; k++) {
+        if (k === 4) {
+            oldParas.push(`<p>अनुच्छेद ${k}<sup class="reference"><a href="#cite_note-${k}">[${k}]</a></sup></p>`);
+            newParas.push(`<p>अनुच्छेद ${k}<sup class="reference"><a href="#cite_note-n4">[4]</a></sup></p>`);
+            const c4 = `Ambedkar (1990). Collected Works Series Vol 1. Govt Press. <a href="https://en.wikipedia.org/wiki/B._R._Ambedkar">Wiki</a> <a href="https://books.google.com/books?id=sharedbook&pg=PA1">GB</a> <a href="https://example.org/series/vol1">vol1</a>`;
+            oldLis.push(`<li id="cite_note-4"><span class="reference-text">${c4}</span></li>`);
+            newLis.push(`<li id="cite_note-n4"><span class="reference-text">${c4}</span></li>`);
+            oldWtParts.push(`अनुच्छेद 4<ref>https://example.org/series/vol1</ref>`);
+            newWtParts.push(`अनुच्छेद 4<ref>https://example.org/series/vol1</ref>`);
+        } else if (k === 18) {
+            oldParas.push(`<p>अनुच्छेद ${k}<sup class="reference"><a href="#cite_note-${k}">[${k}]</a></sup></p>`);
+            newParas.push(`<p>अनुच्छेद ${k}<sup class="reference"><a href="#cite_note-n18">[18]</a></sup></p>`);
+            oldLis.push(`<li id="cite_note-18"><span class="reference-text">Ambedkar (1990). Collected Works Series Vol 5. <a href="https://example.org/series/vol5">vol5</a></span></li>`);
+            newLis.push(`<li id="cite_note-n18"><span class="reference-text">Ambedkar (1990). Collected Works Series Vol 5. Govt Press Mumbai. Retrieved 2025. Archived. <a href="https://example.org/series/vol5">vol5</a></span></li>`);
+            oldWtParts.push(`अनुच्छेद 18<ref name="Series18">{{Cite book|url=https://example.org/series/vol5|title=Vol 5}}</ref>`);
+            newWtParts.push(`अनुच्छेद 18<ref name="Series18">{{Cite book|url=https://example.org/series/vol5|title=Vol 5|publisher=Govt Press}}</ref>`);
+        } else if (k === 50) {
+            // Merged into #18 — text without URL link would falsely look like #4 under naive tokSim if primaryConflict / inline weren't checked!
+            oldParas.push(`<p>अनुच्छेद ${k}<sup class="reference"><a href="#cite_note-${k}">[${k}]</a></sup></p>`);
+            newParas.push(`<p>अनुच्छेद ${k}<sup class="reference"><a href="#cite_note-n18">[18]</a></sup></p>`);
+            oldLis.push(`<li id="cite_note-50"><span class="reference-text">Ambedkar (1990). Collected Works Series Vol 5. Govt Press. <a href="https://en.wikipedia.org/wiki/B._R._Ambedkar">Wiki</a> <a href="https://books.google.com/books?id=sharedbook&pg=PA5">GB</a></span></li>`);
+            oldWtParts.push(`अनुच्छेद 50<ref>{{Cite book|title=Collected Works Series Vol 5|url=https://example.org/series/vol5}}</ref>`);
+            newWtParts.push(`अनुच्छेद 50<ref name="Series18" />`);
+        } else if (k === 51) {
+            // Bare URL upgraded from #52 -> becomes new #50 (since #50 merged into #18)
+            oldParas.push(`<p>अनुच्छेद ${k}<sup class="reference"><a href="#cite_note-${k}">[${k}]</a></sup></p>`);
+            newParas.push(`<p>अनुच्छेद ${k}<sup class="reference"><a href="#cite_note-n50">[50]</a></sup></p>`);
+            oldLis.push(`<li id="cite_note-51"><span class="reference-text"><a href="https://tail.example.org/report">https://tail.example.org/report</a></span></li>`);
+            newLis.push(`<li id="cite_note-n50"><span class="reference-text">Annual Botanical Survey Detailed Report (2025). Academy Press. <a href="https://tail.example.org/report">Report</a></span></li>`);
+            oldWtParts.push(`अनुच्छेद 51<ref>https://tail.example.org/report</ref>`);
+            newWtParts.push(`अनुच्छेद 51<ref name="TailMain">{{Cite web|url=https://tail.example.org/report|title=Annual Botanical Survey}}</ref>`);
+        } else if (k === 52) {
+            oldParas.push(`<p>अनुच्छेद ${k}<sup class="reference"><a href="#cite_note-${k}">[${k}]</a></sup></p>`);
+            newParas.push(`<p>अनुच्छेद ${k}<sup class="reference"><a href="#cite_note-n50">[50]</a></sup></p>`);
+            oldLis.push(`<li id="cite_note-52"><span class="reference-text">Annual Botanical Survey Detailed Report (2025). Academy Press. <a href="https://tail.example.org/report">Report</a></span></li>`);
+            oldWtParts.push(`अनुच्छेद 52<ref name="TailMain">{{Cite web|url=https://tail.example.org/report|title=Annual Botanical Survey}}</ref>`);
+            newWtParts.push(`अनुच्छेद 52<ref name="TailMain" />`);
+        } else {
+            const newNum = k > 50 ? k - 1 : k;
+            oldParas.push(`<p>अनुच्छेद ${k}<sup class="reference"><a href="#cite_note-${k}">[${k}]</a></sup></p>`);
+            newParas.push(`<p>अनुच्छेद ${k}<sup class="reference"><a href="#cite_note-n${newNum}">[${newNum}]</a></sup></p>`);
+            const cK = `Unique Source ${k} (${1960 + k}). <a href="https://item.example.org/doc/${k}">doc-${k}</a>`;
+            oldLis.push(`<li id="cite_note-${k}"><span class="reference-text">${cK}</span></li>`);
+            newLis.push(`<li id="cite_note-n${newNum}"><span class="reference-text">${cK}</span></li>`);
+            oldWtParts.push(`अनुच्छेद ${k}<ref>https://item.example.org/doc/${k}</ref>`);
+            newWtParts.push(`अनुच्छेद ${k}<ref>https://item.example.org/doc/${k}</ref>`);
+        }
+    }
+
+    const oldHtml = '<div class="mw-parser-output">' + oldParas.join('') + '<ol class="references">' + oldLis.join('') + '</ol></div>';
+    const newHtml = '<div class="mw-parser-output">' + newParas.join('') + '<ol class="references">' + newLis.join('') + '</ol></div>';
+    const host = doc.getElementById('host');
+
+    // Check BOTH with wikitext AND HTML-only (without wikitext)
+    for (const opts of [
+        { oldWikitext: oldWtParts.join('\n'), newWikitext: newWtParts.join('\n') },
+        {}
+    ]) {
+        host.innerHTML = buildVisualDiffAndPreviewHtml(doc, oldHtml, newHtml, opts);
+        const removedItems = Array.from(host.querySelectorAll('.drm-vdiff-ref-removed'));
+        assert.equal(removedItems.length, 2, 'Exactly old #50 and old #52 must be removed/merged');
+        assert.ok(removedItems[0].textContent.includes('[विलय → 18]'), 'Old #50 must show [विलय → 18], NOT [विलय → 4]');
+        assert.equal(removedItems[0].textContent.includes('[विलय → 4]'), false);
+        assert.ok(removedItems[1].textContent.includes('[विलय → 50]'), 'Canonical donor #52 at tail must show [विलय → 50]');
+    }
+
+    // Check pure reflist-only HTML guard when primary URLs conflict (no body paragraphs, no wikitext):
+    // #4 has url=vol1, #18 has url=vol5, #50 has url=vol5 (even with lower text similarity to enriched #18!)
+    const reflistOnlyOld = [
+        '<div class="mw-parser-output"><ol class="references">',
+        '<li id="ro4"><span class="reference-text">Ambedkar (1990). Collected Works Series. Govt Press. <a href="https://example.org/series/vol1">vol1</a></span></li>',
+        '<li id="ro18"><span class="reference-text">Different Archive Title X. <a href="https://example.org/series/vol5">vol5</a></span></li>',
+        '<li id="ro50"><span class="reference-text">Ambedkar (1990). Collected Works Series. Govt Press. <a href="https://example.org/series/vol5">vol5</a></span></li>',
+        '</ol></div>'
+    ].join('');
+    const reflistOnlyNew = [
+        '<div class="mw-parser-output"><ol class="references">',
+        '<li id="rn4"><span class="reference-text">Ambedkar (1990). Collected Works Series. Govt Press. <a href="https://example.org/series/vol1">vol1</a></span></li>',
+        '<li id="rn18"><span class="reference-text">Different Archive Title X (Expanded Edition). <a href="https://example.org/series/vol5">vol5</a></span></li>',
+        '</ol></div>'
+    ].join('');
+    host.innerHTML = buildVisualDiffAndPreviewHtml(doc, reflistOnlyOld, reflistOnlyNew, {});
+    const removedGuard = host.querySelector('.drm-vdiff-ref-removed');
+    assert.ok(removedGuard && removedGuard.textContent.includes('[विलय → 2]'), 'Disjoint primary URL conflict must never allow fuzzy fallback to point [50] to vol1 (#1)');
 });

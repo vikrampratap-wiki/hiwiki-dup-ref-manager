@@ -18,7 +18,8 @@ const {
     isMeaningfulUserRefName,
     parseCitationTemplateStructure,
     scoreCitationReferenceQuality,
-    enrichCanonicalCitationTemplate
+    enrichCanonicalCitationTemplate,
+    stripRedundantCitationHtmlEcho
 } = require('./templateOps');
 // @bundle-ignore-end
 
@@ -153,28 +154,35 @@ function _normalizeRefContentForExactMatch(content) {
     return out;
 }
 
-function _buildConflictedNameSet(fullCandidateTokens) {
-    const byKey = Object.create(null);
-    const conflicted = new Set();
+/**
+ * Identifies conflicting ref names (same case-sensitive group + name with differing definitions)
+ * and records each key's active first full definition in document order (matching MediaWiki precedence).
+ */
+function _analyzeNameDefinitions(fullCandidateTokens) {
+    const firstDefByKey = Object.create(null);
+    const conflictedNames = new Set();
 
     for (let i = 0; i < fullCandidateTokens.length; i++) {
         const tk = fullCandidateTokens[i];
         if (tk.isSelfClosing || !tk.name || tk.follow || tk.extends) continue;
         const key = (tk.group || '') + '::' + tk.name;
-        if (!byKey[key]) {
-            byKey[key] = tk;
+        if (!firstDefByKey[key]) {
+            firstDefByKey[key] = tk;
         } else {
-            const first = byKey[key];
+            const first = firstDefByKey[key];
             const sameExact = first.normContent === tk.normContent &&
                 ((!first.targetKey && !tk.targetKey) || _targetsMatchForClustering(first, tk));
             const sameTargetAndDiff = _targetsMatchForClustering(first, tk) && first.diffKey === tk.diffKey;
             if (!sameExact && !sameTargetAndDiff) {
-                conflicted.add(key);
+                conflictedNames.add(key);
             }
         }
     }
 
-    return conflicted;
+    return {
+        conflictedNames: conflictedNames,
+        firstDefByKey: firstDefByKey
+    };
 }
 
 function _scoreRefQuality(refObj, conflictedNamesSet) {
@@ -209,9 +217,9 @@ function _enrichMasterTemplateContent(masterContent, cluster) {
     return _enrichMasterTemplateContentWithMeta(masterContent, cluster, null).content;
 }
 
-function _buildRTemplateRenameOps(wikitext, ignoredRanges, renamedOldNamesMap) {
+function _buildRTemplateRenameOps(wikitext, ignoredRanges, renamedOldRefInfoMap) {
     const ops = [];
-    if (!renamedOldNamesMap || Object.keys(renamedOldNamesMap).length === 0) {
+    if (!renamedOldRefInfoMap || Object.keys(renamedOldRefInfoMap).length === 0) {
         return ops;
     }
 
@@ -280,8 +288,9 @@ function _buildRTemplateRenameOps(wikitext, ignoredRanges, renamedOldNamesMap) {
 
         if (endBraces === -1 || pipePositions.length === 0) continue;
 
-        // First scan named args to determine exact group (group=, grp=, g=)
+        // First scan named args to determine exact group (group=, grp=, g=) and existing page params
         let rGroup = '';
+        const namedParams = new Set();
         const argSegments = [];
         for (let p = 0; p < pipePositions.length; p++) {
             const segStart = pipePositions[p] + 1;
@@ -292,6 +301,7 @@ function _buildRTemplateRenameOps(wikitext, ignoredRanges, renamedOldNamesMap) {
             const eqIdx = rawArg.indexOf('=');
             if (eqIdx !== -1) {
                 const pName = rawArg.slice(0, eqIdx).trim().toLowerCase();
+                namedParams.add(pName);
                 if (pName === 'group' || pName === 'grp' || pName === 'g') {
                     const pVal = rawArg.slice(eqIdx + 1).trim().replace(/^(['"])(.*)\1$/, '$2').trim();
                     rGroup = pVal;
@@ -299,37 +309,99 @@ function _buildRTemplateRenameOps(wikitext, ignoredRanges, renamedOldNamesMap) {
             }
         }
 
+        function hasExplicitPageForSlot(slotNum) {
+            if (slotNum === 1 && (
+                namedParams.has('p') || namedParams.has('pp') || namedParams.has('page') ||
+                namedParams.has('pages') || namedParams.has('at') || namedParams.has('loc')
+            )) {
+                return true;
+            }
+            const s = String(slotNum);
+            return (
+                namedParams.has('p' + s) || namedParams.has('pp' + s) || namedParams.has('page' + s) ||
+                namedParams.has('pages' + s) || namedParams.has('at' + s) || namedParams.has('loc' + s)
+            );
+        }
+
+        let autoSlot = 0;
+        let positionalRefCount = 0;
+        const pendingRpSlots = [];
+
         for (let p = 0; p < argSegments.length; p++) {
             const seg = argSegments[p];
             const rawArg = seg.raw;
             const eqIdx = rawArg.indexOf('=');
             let valueOffset = 0;
             let valRaw = rawArg;
+            let slotNum = 0;
 
             if (eqIdx !== -1) {
                 const pName = rawArg.slice(0, eqIdx).trim().toLowerCase();
                 if (!/^[1-9]$/.test(pName)) continue;
+                slotNum = parseInt(pName, 10);
                 valueOffset = eqIdx + 1;
                 valRaw = rawArg.slice(valueOffset);
+            } else {
+                autoSlot++;
+                slotNum = autoSlot;
             }
 
             const trimmedVal = valRaw.trim();
             if (!trimmedVal) continue;
+            positionalRefCount++;
             const quoteMatch = trimmedVal.match(/^(['"])([\s\S]*)\1$/);
             const innerName = (quoteMatch ? quoteMatch[2] : trimmedVal).trim();
             const mapKey = rGroup + '::' + innerName;
 
-            if (innerName && Object.prototype.hasOwnProperty.call(renamedOldNamesMap, mapKey)) {
-                const targetName = renamedOldNamesMap[mapKey];
-                const relIdx = valRaw.indexOf(trimmedVal);
-                const leadWs = valRaw.slice(0, relIdx);
-                const trailWs = valRaw.slice(relIdx + trimmedVal.length);
-                const rewrittenVal = quoteMatch ? (quoteMatch[1] + targetName + quoteMatch[1]) : targetName;
+            if (innerName && Object.prototype.hasOwnProperty.call(renamedOldRefInfoMap, mapKey)) {
+                const rawEntry = renamedOldRefInfoMap[mapKey];
+                const info = (typeof rawEntry === 'string')
+                    ? { targetName: rawEntry, rpPageText: '' }
+                    : rawEntry;
+                if (info && info.targetName && info.targetName !== innerName) {
+                    const relIdx = valRaw.indexOf(trimmedVal);
+                    const leadWs = valRaw.slice(0, relIdx);
+                    const trailWs = valRaw.slice(relIdx + trimmedVal.length);
+                    const rewrittenVal = quoteMatch ? (quoteMatch[1] + info.targetName + quoteMatch[1]) : info.targetName;
+                    ops.push({
+                        start: seg.start + valueOffset,
+                        end: seg.end,
+                        text: leadWs + rewrittenVal + trailWs
+                    });
+                }
+                if (
+                    info &&
+                    info.rpPageText &&
+                    _isSafeRpPageText(info.rpPageText) &&
+                    !hasExplicitPageForSlot(slotNum)
+                ) {
+                    pendingRpSlots.push({ slot: slotNum, page: info.rpPageText });
+                }
+            }
+        }
+
+        if (pendingRpSlots.length > 0 && !_hasImmediatelyFollowingRp(wikitext, endBraces)) {
+            if (positionalRefCount === 1 && pendingRpSlots.length === 1) {
                 ops.push({
-                    start: seg.start + valueOffset,
-                    end: seg.end,
-                    text: leadWs + rewrittenVal + trailWs
+                    start: endBraces,
+                    end: endBraces,
+                    text: '{{rp|' + pendingRpSlots[0].page + '}}'
                 });
+            } else {
+                const addedParams = pendingRpSlots.map(function (s) {
+                    return '|p' + s.slot + '=' + s.page;
+                }).join('');
+                const insertPos = endBraces - 2;
+                const lastOp = ops.length > 0 ? ops[ops.length - 1] : null;
+                if (lastOp && lastOp.end === insertPos) {
+                    lastOp.text += addedParams;
+                } else {
+                    ops.push({
+                        start: insertPos,
+                        end: insertPos,
+                        text: addedParams
+                    });
+                }
             }
         }
     }
@@ -437,6 +509,17 @@ function _getLazyTplStruct(refObj) {
     return refObj._tplStruct;
 }
 
+function _toComparableCitePlainText(rawStr) {
+    return String(rawStr || '')
+        .replace(/<!--[\s\S]*?-->/g, ' ')
+        .replace(/&nbsp;|&#160;/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\[\[(?:[^\]|]+\|)?([^\]]+)\]\]/g, '$1')
+        .replace(/''+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
 function _meetsSimilarityWithReorderedTemplateSupport(baseRef, candRef, requiredSim) {
     if (requiredSim <= 0) return true;
     const charSim = calculateSimilarityPct(baseRef.normContent, candRef.normContent, requiredSim);
@@ -449,6 +532,23 @@ function _meetsSimilarityWithReorderedTemplateSupport(baseRef, candRef, required
         const ct = (cTpl.params.title || '').replace(/\s+/g, ' ').trim().toLowerCase();
         if (bt && ct && bt === ct) {
             return calculateTokenSimilarityPct(baseRef.normContent, candRef.normContent) >= requiredSim;
+        }
+    }
+
+    const _CS1_HTML_CITE_RE = /<\s*cite\b[^>]*(?:\bdata-ve-ignore\b|\bclass\s*=\s*(?:"[^"]*\b(?:citation|cs1|cs2)\b[^"]*"|'[^']*\b(?:citation|cs1|cs2)\b[^']*')|\bid\s*=\s*(?:"CITEREF|'CITEREF|CITEREF))/i;
+    const baseIsTpl = bTpl.found && bTpl.isStandardCite;
+    const candIsTpl = cTpl.found && cTpl.isStandardCite;
+    const baseIsCs1Html = _CS1_HTML_CITE_RE.test(baseRef.content);
+    const candIsCs1Html = _CS1_HTML_CITE_RE.test(candRef.content);
+    if ((baseIsTpl && candIsCs1Html) || (candIsTpl && baseIsCs1Html) || (baseIsCs1Html && candIsCs1Html)) {
+        const aTxt = baseIsTpl
+            ? Object.keys(bTpl.params).map(function (k) { return bTpl.params[k]; }).join(' ')
+            : _toComparableCitePlainText(baseRef.content);
+        const bTxt = candIsTpl
+            ? Object.keys(cTpl.params).map(function (k) { return cTpl.params[k]; }).join(' ')
+            : _toComparableCitePlainText(candRef.content);
+        if (calculateTokenSimilarityPct(aTxt, bTxt) >= requiredSim) {
+            return true;
         }
     }
     return false;
@@ -564,21 +664,22 @@ function _hasUnresolvedDuplicateRefs(wikitext, useRpTemplate) {
     for (let i = 0; i < tokens.length; i++) {
         const tk = tokens[i];
         if (tk.isSelfClosing || tk.follow || tk.extends || !tk.content) continue;
-        if (isShorthandBackRef(tk.content)) continue;
-        const target = extractPrimaryTargetFromWikitext(tk.content);
+        const effectiveContent = !tk.isInsideLDR ? stripRedundantCitationHtmlEcho(tk.content).content : tk.content;
+        if (isShorthandBackRef(effectiveContent)) continue;
+        const target = extractPrimaryTargetFromWikitext(effectiveContent);
         if (target.isWikipediaPrimary) continue;
-        const bd = extractDiffBreakdown(tk.content);
+        const bd = extractDiffBreakdown(effectiveContent);
 
         const item = {
             name: tk.name || '',
             group: tk.group || '',
-            content: tk.content,
-            normContent: _normalizeRefContentForExactMatch(tk.content),
+            content: effectiveContent,
+            normContent: _normalizeRefContentForExactMatch(effectiveContent),
             targetKey: target.key,
             clusterKey: canonicalClusterTargetKey(target.key),
             isGenericRoot: target.isGenericRoot,
             isWikipediaPrimary: target.isWikipediaPrimary,
-            isComposite: isCompositeCitationWikitext(tk.content),
+            isComposite: isCompositeCitationWikitext(effectiveContent),
             diffKey: bd.fullDiffKey,
             nonPageDiffKey: bd.nonPageDiffKey,
             pageRangeText: bd.pageRangeText,
@@ -628,6 +729,7 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
             mergedCount: 0,
             groupsCount: 0,
             collapsedRepeatCount: 0,
+            cleanedCiteEchoCount: 0,
             skippedWikipediaRefs: 0,
             hasRemainingDuplicates: false,
             templateRemoved: false,
@@ -654,13 +756,17 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
         if (rawTk.isSelfClosing) {
             refTokens.push(rawTk);
         } else {
-            const target = extractPrimaryTargetFromWikitext(rawTk.content);
+            const citeEchoRes = (!rawTk.isInsideLDR && !rawTk.follow && !rawTk.extends && rawTk.content)
+                ? stripRedundantCitationHtmlEcho(rawTk.content)
+                : { content: rawTk.content, changed: false, removedCount: 0 };
+            const effectiveContent = citeEchoRes.content;
+            const target = extractPrimaryTargetFromWikitext(effectiveContent);
             if (target.isWikipediaPrimary) {
                 skippedWikipediaRefs++;
             }
 
-            const normContent = _normalizeRefContentForExactMatch(rawTk.content);
-            const bd = extractDiffBreakdown(rawTk.content);
+            const normContent = _normalizeRefContentForExactMatch(effectiveContent);
+            const bd = extractDiffBreakdown(effectiveContent);
 
             refTokens.push({
                 start: rawTk.start,
@@ -669,13 +775,15 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
                 isInsideLDR: rawTk.isInsideLDR,
                 ldrRangeId: rawTk.ldrRangeId,
                 isWikipediaPrimary: target.isWikipediaPrimary,
-                isComposite: isCompositeCitationWikitext(rawTk.content),
+                isComposite: isCompositeCitationWikitext(effectiveContent),
                 name: rawTk.name,
                 group: rawTk.group,
                 follow: rawTk.follow,
                 extends: rawTk.extends,
                 extraAttrsRaw: rawTk.extraAttrsRaw,
-                content: rawTk.content,
+                content: effectiveContent,
+                rawContent: rawTk.content,
+                hasCiteEcho: Boolean(citeEchoRes.changed),
                 normContent: normContent,
                 primaryUrl: target.url,
                 targetKey: target.key,
@@ -691,11 +799,13 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
         }
     }
 
-    const conflictedNamesSet = _buildConflictedNameSet(
+    const nameDefAnalysis = _analyzeNameDefinitions(
         refTokens.filter(function (t) {
             return !t.isSelfClosing && !t.follow && !t.extends && t.content && t.content.length > 0;
         })
     );
+    const conflictedNamesSet = nameDefAnalysis.conflictedNames;
+    const firstDefByKey = nameDefAnalysis.firstDefByKey;
 
     const ldrNamedRefs = [];
     if (matchLdr) {
@@ -779,10 +889,12 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
     }
 
     const replacementsMap = new Map();
-    const renamedOldNamesMap = Object.create(null);
+    const renamedOldRefInfoMap = Object.create(null);
+    const deselectedClusterStarts = new Set();
     const nameCounter = { val: 0 };
     let mergedCount = 0;
     let activeGroupsCount = 0;
+    let cleanedCiteEchoCount = 0;
     const detailsList = [];
 
     for (let c = 0; c < clusters.length; c++) {
@@ -851,32 +963,64 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
             isRpCluster: clusterObj.isRpCluster,
             isLdrMatch: Boolean(ldrAnchor),
             canonicalUpgraded: !ldrAnchor && bestRef !== cluster[0],
+            cleanedCiteEcho: !ldrAnchor && Boolean(bestRef.hasCiteEcho || cluster[0].hasCiteEcho),
             enrichedFields: enrichRes.enrichedFields.slice()
         });
 
         if (!isSelected) {
+            for (let m = 0; m < cluster.length; m++) {
+                deselectedClusterStarts.add(cluster[m].start);
+            }
             continue;
         }
         activeGroupsCount++;
 
-        // Pass 2: record all distinct non-conflicted old names in the same group (case-sensitive!)
-        for (let m = 0; m < cluster.length; m++) {
-            const oldName = cluster[m].name;
-            if (oldName && oldName !== chosenName && !conflictedNamesSet.has(clusterGroup + '::' + oldName)) {
-                renamedOldNamesMap[clusterGroup + '::' + oldName] = chosenName;
-            }
-        }
-
-        function buildMemberRpSuffix(member) {
+        function getMemberRpPage(member) {
             if (
                 !clusterObj.isRpCluster ||
+                !member ||
                 !member.pageRangeText ||
-                !_isSafeRpPageText(member.pageRangeText) ||
-                _hasImmediatelyFollowingRp(wikitext, member.end)
+                !_isSafeRpPageText(member.pageRangeText)
             ) {
                 return '';
             }
-            return '{{rp|' + member.pageRangeText + '}}';
+            return member.pageRangeText;
+        }
+
+        function buildMemberRpSuffix(member) {
+            const rpPage = getMemberRpPage(member);
+            if (!rpPage || _hasImmediatelyFollowingRp(wikitext, member.end)) {
+                return '';
+            }
+            return '{{rp|' + rpPage + '}}';
+        }
+
+        // Pass 2: record all distinct old names (including active first definitions of conflicted names)
+        // along with per-definition page ranges so pre-existing self-closing/{{r}} calls never lose pages or orphan
+        for (let m = 0; m < cluster.length; m++) {
+            const member = cluster[m];
+            const oldName = member.name;
+            if (!oldName) continue;
+            const tkKey = clusterGroup + '::' + oldName;
+            const rpPageText = getMemberRpPage(member);
+
+            if (conflictedNamesSet.has(tkKey)) {
+                // Only remap a conflicted name if its active first definition was rewritten under a non-conflicted name
+                if (firstDefByKey[tkKey] === member && chosenName !== oldName) {
+                    renamedOldRefInfoMap[tkKey] = {
+                        targetName: chosenName,
+                        rpPageText: rpPageText
+                    };
+                }
+                continue;
+            }
+
+            if ((oldName !== chosenName || rpPageText) && !Object.prototype.hasOwnProperty.call(renamedOldRefInfoMap, tkKey)) {
+                renamedOldRefInfoMap[tkKey] = {
+                    targetName: chosenName,
+                    rpPageText: rpPageText
+                };
+            }
         }
 
         if (ldrAnchor) {
@@ -899,6 +1043,9 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
         let masterContent = enrichRes.content;
         if (clusterObj.isRpCluster) {
             masterContent = stripPageLocatorsForRp(masterContent);
+        }
+        if (bestRef.hasCiteEcho || cluster[0].hasCiteEcho) {
+            cleanedCiteEchoCount++;
         }
 
         const masterAttrs = _buildRefTagOpenAttrs(chosenName, clusterGroup, cluster[0].extraAttrsRaw || bestRef.extraAttrsRaw);
@@ -927,20 +1074,57 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
         }
     }
 
+    // Also strip redundant CS1/VE `<cite ...>...</cite>` HTML echoes inside standalone non-clustered <ref> tags
+    if (opts.cleanCiteEcho !== false) {
+        for (let tIdx = 0; tIdx < refTokens.length; tIdx++) {
+            const tk = refTokens[tIdx];
+            if (
+                tk.isSelfClosing ||
+                tk.isInsideLDR ||
+                tk.follow ||
+                tk.extends ||
+                !tk.hasCiteEcho ||
+                replacementsMap.has(tk.start) ||
+                deselectedClusterStarts.has(tk.start)
+            ) {
+                continue;
+            }
+            const openEnd = tk.fullRaw ? tk.fullRaw.indexOf('>') : -1;
+            if (openEnd !== -1 && /<\/\s*ref\s*>$/i.test(tk.fullRaw)) {
+                replacementsMap.set(tk.start, {
+                    start: tk.start,
+                    end: tk.end,
+                    text: tk.fullRaw.slice(0, openEnd + 1) + tk.content + '</ref>'
+                });
+                cleanedCiteEchoCount++;
+            }
+        }
+    }
+
     // Remap pre-existing self-closing refs and follow/extends chains in the same case-sensitive group
     for (let tIdx = 0; tIdx < refTokens.length; tIdx++) {
         const tk = refTokens[tIdx];
         const tkGroup = tk.group || '';
         if (tk.isSelfClosing && !tk.isInsideLDR && tk.name && !tk.follow && !tk.extends) {
             const tkKey = tkGroup + '::' + tk.name;
-            if (Object.prototype.hasOwnProperty.call(renamedOldNamesMap, tkKey)) {
-                const targetName = renamedOldNamesMap[tkKey];
-                const remappedAttrs = _buildRefTagOpenAttrs(targetName, tkGroup, tk.extraAttrsRaw);
-                replacementsMap.set(tk.start, {
-                    start: tk.start,
-                    end: tk.end,
-                    text: '<ref ' + remappedAttrs + ' />'
-                });
+            if (Object.prototype.hasOwnProperty.call(renamedOldRefInfoMap, tkKey)) {
+                const remapInfo = renamedOldRefInfoMap[tkKey];
+                const targetName = remapInfo.targetName;
+                const scRpSuffix = (
+                    remapInfo.rpPageText &&
+                    _isSafeRpPageText(remapInfo.rpPageText) &&
+                    !_hasImmediatelyFollowingRp(wikitext, tk.end)
+                ) ? ('{{rp|' + remapInfo.rpPageText + '}}') : '';
+                if (targetName !== tk.name || scRpSuffix) {
+                    const baseTag = (targetName !== tk.name)
+                        ? ('<ref ' + _buildRefTagOpenAttrs(targetName, tkGroup, tk.extraAttrsRaw) + ' />')
+                        : tk.fullRaw;
+                    replacementsMap.set(tk.start, {
+                        start: tk.start,
+                        end: tk.end,
+                        text: baseTag + scRpSuffix
+                    });
+                }
             }
         } else if (tk.follow || tk.extends) {
             let newFollow = tk.follow || '';
@@ -949,16 +1133,22 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
 
             if (newFollow) {
                 const followKey = tkGroup + '::' + newFollow;
-                if (Object.prototype.hasOwnProperty.call(renamedOldNamesMap, followKey)) {
-                    newFollow = renamedOldNamesMap[followKey];
-                    refAttrChanged = true;
+                if (Object.prototype.hasOwnProperty.call(renamedOldRefInfoMap, followKey)) {
+                    const mappedFollow = renamedOldRefInfoMap[followKey].targetName;
+                    if (mappedFollow && mappedFollow !== newFollow) {
+                        newFollow = mappedFollow;
+                        refAttrChanged = true;
+                    }
                 }
             }
             if (newExtends) {
                 const extendsKey = tkGroup + '::' + newExtends;
-                if (Object.prototype.hasOwnProperty.call(renamedOldNamesMap, extendsKey)) {
-                    newExtends = renamedOldNamesMap[extendsKey];
-                    refAttrChanged = true;
+                if (Object.prototype.hasOwnProperty.call(renamedOldRefInfoMap, extendsKey)) {
+                    const mappedExtends = renamedOldRefInfoMap[extendsKey].targetName;
+                    if (mappedExtends && mappedExtends !== newExtends) {
+                        newExtends = mappedExtends;
+                        refAttrChanged = true;
+                    }
                 }
             }
 
@@ -981,8 +1171,8 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
         }
     }
 
-    // Remap {{r|oldName}} and {{r|group=...|oldName}} calls for all renamed refs
-    const rTemplateOps = _buildRTemplateRenameOps(wikitext, ignoredRanges, renamedOldNamesMap);
+    // Remap {{r|oldName}} and {{r|group=...|oldName}} calls for all renamed refs (preserving {{rp}} pages when stripped)
+    const rTemplateOps = _buildRTemplateRenameOps(wikitext, ignoredRanges, renamedOldRefInfoMap);
     for (let rIdx = 0; rIdx < rTemplateOps.length; rIdx++) {
         replacementsMap.set(rTemplateOps[rIdx].start, rTemplateOps[rIdx]);
     }
@@ -1071,6 +1261,7 @@ function consolidateDuplicateRefsInWikitext(wikitext, matchCriteria, minSimilari
         mergedCount: mergedCount,
         groupsCount: activeGroupsCount,
         collapsedRepeatCount: collapsedRepeatCount,
+        cleanedCiteEchoCount: cleanedCiteEchoCount,
         skippedWikipediaRefs: skippedWikipediaRefs,
         hasRemainingDuplicates: hasRemainingDuplicates,
         templateRemoved: templateRemoved,
@@ -1085,6 +1276,7 @@ function buildFixEditSummary(res) {
     const merged = res.mergedCount || 0;
     const groups = res.groupsCount || 0;
     const collapsed = res.collapsedRepeatCount || 0;
+    const citeCleaned = res.cleanedCiteEchoCount || 0;
 
     if (merged > 0) {
         if (merged === 1) {
@@ -1104,12 +1296,16 @@ function buildFixEditSummary(res) {
         }
     }
 
+    if (citeCleaned > 0) {
+        parts.push(citeCleaned + ' सन्दर्भों से दोहराया गया <cite> HTML साँचा साफ़ किया');
+    }
+
     if (res.templateRemoved) {
         const tplLabel = (res.removedTemplates && res.removedTemplates.length > 0)
             ? res.removedTemplates.map(function (t) { return OPEN_TPL + t + CLOSE_TPL; }).join(', ')
             : 'द्विरुक्त सन्दर्भ साँचा';
 
-        if (merged === 0 && collapsed === 0) {
+        if (merged === 0 && collapsed === 0 && citeCleaned === 0) {
             parts.push('द्विरुक्त सन्दर्भ शेष न होने पर ' + tplLabel + ' हटाया');
         } else {
             parts.push(tplLabel + ' हटाया');
@@ -1130,6 +1326,9 @@ function buildFixShortNote(res) {
     }
     if (res.collapsedRepeatCount > 0) {
         noteParts.push('दोहराए टैग हटाए: ' + res.collapsedRepeatCount);
+    }
+    if (res.cleanedCiteEchoCount > 0) {
+        noteParts.push('<cite> प्रतिलिपि साफ़: ' + res.cleanedCiteEchoCount);
     }
     if (res.templateRemoved) {
         noteParts.push('साँचा हटाया');

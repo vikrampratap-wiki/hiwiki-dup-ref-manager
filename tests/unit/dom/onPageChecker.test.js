@@ -503,3 +503,42 @@ test('v6.3: onPageChecker quick-fix modal switches between Wikitext Diff and Vis
     assert.ok(modal.querySelector('.drm-quickfix-diff').innerHTML.includes('wikitext diff row'));
 });
 
+test('onPageChecker duplicate-references-table wraps extremely long URLs with fixed layout without truncating them', async () => {
+    const longUrl = 'https://archive.example.org/details/long-hindi-slug-' + 'abcde12345'.repeat(28) + '/page/77';
+    assert.ok(longUrl.length > 300);
+
+    const dom = new JSDOM(`<!DOCTYPE html><html><body>
+        <div class="mw-parser-output">
+            <div class="mw-heading mw-heading2"><h2 id="सन्दर्भ">सन्दर्भ</h2></div>
+            <div class="reflist">
+                <ol class="references">
+                    <li id="lu1"><span class="reference-text"><a href="${longUrl}">${longUrl}</a></span></li>
+                    <li id="lu2"><span class="reference-text"><a href="${longUrl}">${longUrl}</a></span></li>
+                </ol>
+            </div>
+        </div>
+    </body></html>`);
+
+    const doc = dom.window.document;
+    let capturedCss = '';
+    const mockMw = {
+        loader: { load() {} },
+        config: { get: (k) => (k === 'wgPageName' ? 'Long_URL_OnPage_Test' : []) },
+        util: {
+            addCSS(css) { capturedCss += String(css || ''); },
+            getUrl: (t) => '/wiki/' + t
+        },
+        notify() {},
+        Api: function () {
+            return { get: () => Promise.resolve({}), post: () => Promise.resolve({}) };
+        }
+    };
+
+    await initOnPageDuplicateChecker(doc, mockMw);
+    assert.ok(capturedCss.includes('.duplicate-references-table') && capturedCss.includes('table-layout: fixed'));
+    assert.ok(capturedCss.includes('.drm-onpage-url') && capturedCss.includes('word-break: break-all'));
+    const link = doc.querySelector('.duplicate-references-table a.drm-onpage-url');
+    assert.ok(link, 'On-page details table must tag URL link with .drm-onpage-url');
+    assert.equal(link.textContent, longUrl, 'Full URL must NOT be shortened in on-page table');
+});
+

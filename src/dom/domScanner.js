@@ -4,6 +4,7 @@
 const {
     isWikipediaUrl,
     normalizeExternalUrl,
+    unwrapWaybackArchiveUrl,
     normalizeUrlKey,
     isGenericRootUrl,
     isIgnoredUrl,
@@ -38,8 +39,8 @@ function _isHiddenDomNode(node) {
     return false;
 }
 
-function getCleanRefText(element) {
-    if (!element) return '';
+function _prepareCleanRefClone(element) {
+    if (!element) return null;
     const refTextNode = (element.querySelector && element.querySelector('.reference-text')) || element;
     const clone = refTextNode.cloneNode(true);
 
@@ -54,8 +55,76 @@ function getCleanRefText(element) {
                 styledNodes[j].remove();
             }
         }
+        // Remove duplicate VE/CX <cite> echo when two CS1 <cite> nodes echo each other inside one reference
+        const citeNodes = Array.from(clone.querySelectorAll('cite'));
+        if (citeNodes.length >= 2) {
+            const seenCiteNorms = [];
+            for (let c = 0; c < citeNodes.length; c++) {
+                const cNode = citeNodes[c];
+                const isCs1OrVe = (cNode.hasAttribute && cNode.hasAttribute('data-ve-ignore')) ||
+                    (cNode.className && /\b(?:citation|cs1|cs2)\b/i.test(String(cNode.className))) ||
+                    (cNode.id && /^CITEREF/i.test(cNode.id));
+                if (!isCs1OrVe) continue;
+                const cNorm = (cNode.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (!cNorm) continue;
+                const isEcho = seenCiteNorms.some(function (prev) {
+                    return prev === cNorm || (cNorm.length >= 16 && (prev.indexOf(cNorm) !== -1 || cNorm.indexOf(prev) !== -1));
+                });
+                if (isEcho) {
+                    cNode.remove();
+                } else {
+                    seenCiteNorms.push(cNorm);
+                }
+            }
+        }
     }
 
+    return clone;
+}
+
+/**
+ * Strips quotation marks placed around external CS1 `<a ...>title</a>` links on a cloned
+ * `.reference-text` node so differing title paraphrases for the same URL do not masquerade as `<q>` quotes.
+ */
+function _extractQuoteCheckTextFromClone(clone) {
+    if (!clone) return '';
+    if (clone.querySelectorAll) {
+        const links = clone.querySelectorAll('a[href]');
+        for (let i = 0; i < links.length; i++) {
+            const a = links[i];
+            const href = (a.getAttribute('href') || '').trim();
+            if (!/^(?:https?:)?\/\//i.test(href)) continue;
+
+            // MediaWiki CS1 puts quotes inside the <a> ("Title")
+            const aTxt = (a.textContent || '').trim();
+            if (
+                aTxt.length >= 2 &&
+                ((aTxt.charAt(0) === '"' && aTxt.charAt(aTxt.length - 1) === '"') ||
+                 (aTxt.charAt(0) === '\u201c' && aTxt.charAt(aTxt.length - 1) === '\u201d'))
+            ) {
+                a.textContent = aTxt.slice(1, -1);
+                continue;
+            }
+
+            // Fallback when quotes wrap outside <a> ("<a>Title</a>")
+            const prev = a.previousSibling;
+            const next = a.nextSibling;
+            if (prev && prev.nodeType === 3 && next && next.nodeType === 3) {
+                const pVal = prev.nodeValue || '';
+                const nVal = next.nodeValue || '';
+                if (/["\u201c]\s*$/.test(pVal) && /^\s*["\u201d]/.test(nVal)) {
+                    prev.nodeValue = pVal.replace(/["\u201c](\s*)$/, '$1');
+                    next.nodeValue = nVal.replace(/^(\s*)["\u201d]/, '$1');
+                }
+            }
+        }
+    }
+    return (clone.textContent || '').replace(/\s+/g, ' ').trim();
+}
+
+function getCleanRefText(element) {
+    const clone = _prepareCleanRefClone(element);
+    if (!clone) return '';
     return (clone.textContent || '').replace(/\s+/g, ' ').trim();
 }
 
@@ -206,6 +275,8 @@ function _extractDomPrimaryTarget(item, cleanText) {
     let primaryExternalKey = '';
     let firstResolverUrl = '';
     let firstWpUrl = '';
+    let firstArchivedFallbackUrl = '';
+    let firstArchivedFallbackKey = '';
     const hrefStringsForId = [];
 
     for (let i = 0; i < links.length; i++) {
@@ -241,6 +312,16 @@ function _extractDomPrimaryTarget(item, cleanText) {
 
         const linkText = (link.textContent || '').trim();
         if (isIgnoredUrl(normUrl, linkText)) {
+            if (!firstArchivedFallbackUrl) {
+                const unwrapped = unwrapWaybackArchiveUrl(normUrl);
+                if (unwrapped && !isWikipediaUrl(unwrapped) && !isIgnoredUrl(unwrapped, '')) {
+                    const unwrappedKey = normalizeUrlKey(unwrapped);
+                    if (unwrappedKey) {
+                        firstArchivedFallbackUrl = unwrapped;
+                        firstArchivedFallbackKey = unwrappedKey;
+                    }
+                }
+            }
             continue;
         }
 
@@ -298,7 +379,19 @@ function _extractDomPrimaryTarget(item, cleanText) {
         }
     }
 
-    // 4. Wikipedia-only citation (primary target is Wikipedia) -> excluded
+    // 4. Archived Wayback wrapper whose live target matches another live reference (CS1 dead/bot: unknown links)
+    if (firstArchivedFallbackUrl && firstArchivedFallbackKey) {
+        return {
+            kind: 'url',
+            key: firstArchivedFallbackKey,
+            url: firstArchivedFallbackUrl,
+            urlKey: firstArchivedFallbackKey,
+            isGenericRoot: isGenericRootUrl(firstArchivedFallbackUrl),
+            isArchiveFallback: true
+        };
+    }
+
+    // 5. Wikipedia-only citation (primary target is Wikipedia) -> excluded
     if (firstWpUrl) {
         return null;
     }
@@ -375,9 +468,12 @@ function extractDuplicatesFromDOM(rootDoc, minSimilarityPct) {
 
             const refId = item.id || ('ref-' + listIdx + '-' + refCounter);
             const refNumStr = String(refCounter);
-            const refText = getCleanRefText(item);
+            const cleanClone = _prepareCleanRefClone(item);
+            const refText = cleanClone ? (cleanClone.textContent || '').replace(/\s+/g, ' ').trim() : '';
             const target = _extractDomPrimaryTarget(item, refText);
             if (!target || !target.key) continue;
+
+            const quoteCheckText = cleanClone ? _extractQuoteCheckTextFromClone(cleanClone) : refText;
 
             const qNodes = item.querySelectorAll ? item.querySelectorAll('q') : [];
             const quotes = [];
@@ -391,8 +487,10 @@ function extractDuplicatesFromDOM(rootDoc, minSimilarityPct) {
                 num: refNumStr,
                 number: refCounter,
                 text: refText,
+                quoteCheckText: quoteCheckText,
                 sectionIndex: sectionIdx,
-                quotes: quotes
+                quotes: quotes,
+                isArchiveFallback: Boolean(target.isArchiveFallback)
             };
 
             const diffKey = extractDomDifferentiatingKey(target.url || target.key, refObj);
@@ -400,7 +498,12 @@ function extractDuplicatesFromDOM(rootDoc, minSimilarityPct) {
             const bucketKey = clusterTargetKey + '::' + diffKey;
 
             if (targetMap.has(bucketKey)) {
-                targetMap.get(bucketKey).refs.push(refObj);
+                const bucket = targetMap.get(bucketKey);
+                bucket.refs.push(refObj);
+                if (bucket.target.isArchiveFallback && !target.isArchiveFallback) {
+                    bucket.target = target;
+                    bucket.targetKey = target.key;
+                }
             } else {
                 targetMap.set(bucketKey, {
                     targetKey: target.key,
@@ -422,6 +525,8 @@ function extractDuplicatesFromDOM(rootDoc, minSimilarityPct) {
 
             for (let c = 0; c < clusters.length; c++) {
                 const cluster = clusters[c];
+                // Never flag two bare archive-snapshot-only refs unless at least one carries a live/direct target
+                if (!cluster.some(function (r) { return !r.isArchiveFallback; })) continue;
                 if (areIntentionallyDifferentCitations(targetKey, cluster)) continue;
 
                 let minPairSim = 100;

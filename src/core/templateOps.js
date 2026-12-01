@@ -12,7 +12,16 @@ const {
     TOOL_SUMMARY_TAG
 } = require('./constants');
 const { getIgnoredRanges, getRangeContaining, isIndexInRanges } = require('./wikitextRanges');
-const { isbn10To13 } = require('./urlAndIds');
+const {
+    isbn10To13,
+    extractIdentifiersFromText,
+    canonicalClusterTargetKey,
+    normalizeExternalUrl,
+    normalizeUrlKey,
+    isWikipediaUrl,
+    isIgnoredUrl
+} = require('./urlAndIds');
+const { calculateTokenSimilarityPct } = require('./similarity');
 // @bundle-ignore-end
 
 function _escapeRegexChars(str) {
@@ -497,6 +506,322 @@ function _tplIsTrailingDecorOnly(str) {
     return rem === '';
 }
 
+function _extractCs1CiteTagBlocks(rawContent) {
+    const raw = String(rawContent || '');
+    const blocks = [];
+    if (!/<\s*cite\b/i.test(raw)) return blocks;
+
+    const ignored = getIgnoredRanges(raw);
+    let pos = 0;
+
+    while (pos < raw.length) {
+        const lt = raw.indexOf('<', pos);
+        if (lt === -1) break;
+        const ign = getRangeContaining(lt, ignored);
+        if (ign) {
+            pos = ign.end;
+            continue;
+        }
+        const slice = raw.slice(lt);
+        if (!/^<\s*cite(?=[\s>/])/i.test(slice)) {
+            pos = lt + 1;
+            continue;
+        }
+
+        // Scan opening <cite ...> handling quoted attributes
+        let p = lt + 5;
+        let q = '';
+        let openGt = -1;
+        while (p < raw.length) {
+            const ch = raw.charAt(p);
+            if (q) {
+                if (ch === q) q = '';
+            } else if (ch === '"' || ch === "'") {
+                q = ch;
+            } else if (ch === '>') {
+                openGt = p;
+                break;
+            }
+            p++;
+        }
+        if (openGt === -1) {
+            pos = lt + 1;
+            continue;
+        }
+
+        const openTagText = raw.slice(lt, openGt + 1);
+        const attrText = raw.slice(lt + 5, openGt);
+        if (/\/\s*>$/.test(openTagText)) {
+            pos = openGt + 1;
+            continue;
+        }
+
+        // Scan matching </cite> respecting nested <cite> if any
+        let depth = 1;
+        let scan = openGt + 1;
+        let closeEnd = -1;
+        let innerEnd = -1;
+        while (scan < raw.length) {
+            const nextLt = raw.indexOf('<', scan);
+            if (nextLt === -1) break;
+            const cIgn = getRangeContaining(nextLt, ignored);
+            if (cIgn) {
+                scan = cIgn.end;
+                continue;
+            }
+            const rest = raw.slice(nextLt);
+            if (/^<\s*\/\s*cite\s*>/i.test(rest)) {
+                const closeMatch = /^<\s*\/\s*cite\s*>/i.exec(rest);
+                depth--;
+                if (depth === 0) {
+                    innerEnd = nextLt;
+                    closeEnd = nextLt + closeMatch[0].length;
+                    break;
+                }
+                scan = nextLt + closeMatch[0].length;
+                continue;
+            }
+            if (/^<\s*cite(?=[\s>/])/i.test(rest)) {
+                // Skip non-self-closing nested <cite>
+                let np = nextLt + 5;
+                let nq = '';
+                let nGt = -1;
+                while (np < raw.length) {
+                    const nch = raw.charAt(np);
+                    if (nq) {
+                        if (nch === nq) nq = '';
+                    } else if (nch === '"' || nch === "'") {
+                        nq = nch;
+                    } else if (nch === '>') {
+                        nGt = np;
+                        break;
+                    }
+                    np++;
+                }
+                if (nGt !== -1) {
+                    if (!/\/\s*>$/.test(raw.slice(nextLt, nGt + 1))) {
+                        depth++;
+                    }
+                    scan = nGt + 1;
+                    continue;
+                }
+            }
+            scan = nextLt + 1;
+        }
+
+        if (closeEnd === -1) {
+            pos = openGt + 1;
+            continue;
+        }
+
+        const hasVeIgnore = /\bdata-ve-ignore\b/i.test(attrText);
+        const hasCitationClass = /\bclass\s*=\s*(?:"[^"]*\b(?:citation|cs1|cs2)\b[^"]*"|'[^']*\b(?:citation|cs1|cs2)\b[^']*'|[^\s>]*\b(?:citation|cs1|cs2)\b[^\s>]*)/i.test(attrText);
+        const hasCiterefId = /\bid\s*=\s*(?:"CITEREF[^"]*"|'CITEREF[^']*'|CITEREF\S+)/i.test(attrText);
+
+        blocks.push({
+            start: lt,
+            end: closeEnd,
+            attrText: attrText,
+            inner: raw.slice(openGt + 1, innerEnd),
+            hasVeIgnore: hasVeIgnore,
+            hasCitationClass: hasCitationClass,
+            hasCiterefId: hasCiterefId,
+            isCs1Artifact: hasVeIgnore || hasCitationClass || hasCiterefId
+        });
+        pos = closeEnd;
+    }
+
+    return blocks;
+}
+
+function _citePlainTextFromHtml(html) {
+    return String(html || '')
+        .replace(/<!--[\s\S]*?-->/g, ' ')
+        .replace(/&nbsp;|&#160;/gi, ' ')
+        .replace(/\[\[(?:[^\]|]+\|)?([^\]]+)\]\]/g, '$1')
+        .replace(/\[(?:https?:)?\/\/\S+\s+([^\]]+)\]/gi, '$1')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/'{2,5}/g, ' ')
+        .replace(/[^\p{L}\p{N}\s.-]+/gu, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+}
+
+function _collectNormalizedSignalsForCiteCheck(rawText) {
+    const str = String(rawText || '');
+    const idSet = new Set();
+    let decodedStr = str;
+    try {
+        decodedStr = decodeURIComponent(str);
+    } catch (e) {
+        decodedStr = str;
+    }
+    const ids = extractIdentifiersFromText(str).concat(decodedStr !== str ? extractIdentifiersFromText(decodedStr) : []);
+    for (let i = 0; i < ids.length; i++) {
+        const ck = canonicalClusterTargetKey(ids[i].key) || ids[i].key;
+        if (ck) idSet.add(ck);
+    }
+
+    const urlSet = new Set();
+    const urlRe = /(?:https?:)?\/\/[^\s|<>"'\[\]{}]+/gi;
+    let m;
+    while ((m = urlRe.exec(str)) !== null) {
+        const normU = normalizeExternalUrl(m[0]);
+        if (!normU || isWikipediaUrl(normU) || isIgnoredUrl(normU, '')) continue;
+        const uk = normalizeUrlKey(normU);
+        if (uk) urlSet.add(uk);
+    }
+    return { idSet: idSet, urlSet: urlSet };
+}
+
+function _setSharesAny(aSet, bSet) {
+    if (!aSet || !bSet || aSet.size === 0 || bSet.size === 0) return false;
+    let hit = false;
+    aSet.forEach(function (v) {
+        if (bSet.has(v)) hit = true;
+    });
+    return hit;
+}
+
+function _doesCiteBlockEchoTemplate(citeBlock, companionRaw, companionTpl, companionSignals) {
+    if (!citeBlock || !citeBlock.isCs1Artifact || !companionTpl || !companionTpl.found) {
+        return false;
+    }
+    const citeSignals = _collectNormalizedSignalsForCiteCheck(citeBlock.inner);
+    if (_setSharesAny(citeSignals.idSet, companionSignals.idSet)) return true;
+    if (_setSharesAny(citeSignals.urlSet, companionSignals.urlSet)) return true;
+
+    const citePlain = _citePlainTextFromHtml(citeBlock.inner);
+    if (!citePlain) return false;
+
+    const params = companionTpl.params || {};
+    const titleNorm = _citePlainTextFromHtml(params.title || params['शीर्षक'] || '');
+    if (titleNorm && titleNorm.length >= 4 && citePlain.indexOf(titleNorm) !== -1) {
+        return true;
+    }
+
+    const authorRaw = params.last || params.author || params.last1 || params.author1 || params['लेखक'] || '';
+    const authorNorm = _citePlainTextFromHtml(authorRaw);
+    const yearRaw = String(params.year || params.date || params['वर्ष'] || params['तिथि'] || '').trim().toLowerCase();
+    const yrMatch = yearRaw.match(/\b(1[89]\d{2}|20\d{2})\b/);
+    if (citeBlock.hasCiterefId) {
+        if (authorNorm && authorNorm.length >= 3 && citePlain.indexOf(authorNorm) !== -1) return true;
+        if (yrMatch && citePlain.indexOf(yrMatch[1]) !== -1 && (citeBlock.hasVeIgnore || citeBlock.hasCitationClass)) {
+            return true;
+        }
+    }
+
+    const companionPlain = _citePlainTextFromHtml(
+        Object.keys(params).map(function (k) { return params[k]; }).join(' ')
+    );
+    if (companionPlain && (citeBlock.hasVeIgnore && citeBlock.hasCitationClass)) {
+        if (calculateTokenSimilarityPct(citePlain, companionPlain) >= 25) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function stripRedundantCitationHtmlEcho(rawContent) {
+    const raw = String(rawContent || '');
+    const citeBlocks = _extractCs1CiteTagBlocks(raw);
+    if (citeBlocks.length === 0) {
+        return { content: raw, changed: false, removedCount: 0 };
+    }
+
+    // Remove CS1 artifact blocks temporarily to inspect companion templates in the same <ref>
+    let nonCiteParts = [];
+    let cPos = 0;
+    for (let i = 0; i < citeBlocks.length; i++) {
+        if (citeBlocks[i].isCs1Artifact) {
+            nonCiteParts.push(raw.slice(cPos, citeBlocks[i].start));
+            cPos = citeBlocks[i].end;
+        }
+    }
+    nonCiteParts.push(raw.slice(cPos));
+    const companionRaw = nonCiteParts.join(' ').trim();
+    let companionTpl = parseCitationTemplateStructure(companionRaw);
+    if (!companionTpl.found) {
+        const embeddedIdx = companionRaw.search(/\{\{\s*(?:(?:template|साँचा|सांचा)\s*:\s*)?(?:cite[\s_a-z0-9]*|citation|उद्धरण|सन्दर्भ|संदर्भ|वेब\s+सन्दर्भ|पुस्तक\s+सन्दर्भ|समाचार\s+सन्दर्भ|पत्रिका\s+सन्दर्भ)(?=[\s|}])/i);
+        if (embeddedIdx !== -1) {
+            companionTpl = parseCitationTemplateStructure(companionRaw.slice(embeddedIdx));
+        }
+    }
+    const hasCompanionCiteTpl = Boolean(
+        companionTpl.found && (companionTpl.isStandardCite || companionTpl.isOtherTemplate)
+    );
+    const companionSignals = hasCompanionCiteTpl ? _collectNormalizedSignalsForCiteCheck(companionRaw) : null;
+
+    const toStrip = [];
+    const keptCiteBlocks = [];
+
+    for (let i = 0; i < citeBlocks.length; i++) {
+        const blk = citeBlocks[i];
+        if (!blk.isCs1Artifact) continue;
+
+        let shouldStrip = false;
+        if (hasCompanionCiteTpl && _doesCiteBlockEchoTemplate(blk, companionRaw, companionTpl, companionSignals)) {
+            shouldStrip = true;
+        } else if (keptCiteBlocks.length > 0) {
+            const curPlain = _citePlainTextFromHtml(blk.inner);
+            const curSig = _collectNormalizedSignalsForCiteCheck(blk.inner);
+            for (let k = 0; k < keptCiteBlocks.length; k++) {
+                const prev = keptCiteBlocks[k];
+                if (_setSharesAny(curSig.idSet, prev.signals.idSet) || _setSharesAny(curSig.urlSet, prev.signals.urlSet)) {
+                    shouldStrip = true;
+                    break;
+                }
+                if (curPlain && prev.plain && calculateTokenSimilarityPct(curPlain, prev.plain) >= 75) {
+                    shouldStrip = true;
+                    break;
+                }
+            }
+        }
+
+        if (shouldStrip) {
+            toStrip.push(blk);
+        } else {
+            keptCiteBlocks.push({
+                plain: _citePlainTextFromHtml(blk.inner),
+                signals: _collectNormalizedSignalsForCiteCheck(blk.inner)
+            });
+        }
+    }
+
+    if (toStrip.length === 0) {
+        return { content: raw, changed: false, removedCount: 0 };
+    }
+
+    let outParts = [];
+    let cursor = 0;
+    for (let i = 0; i < toStrip.length; i++) {
+        const blk = toStrip[i];
+        let segBefore = raw.slice(cursor, blk.start);
+        // Clean trailing whitespace between template `}}` and `<cite ...>`
+        segBefore = segBefore.replace(/(\}\})[ \t]+$/g, '$1');
+        outParts.push(segBefore);
+        cursor = blk.end;
+        // Skip redundant stray period / spaces immediately after a stripped <cite> if preceded by template `}}`
+        const after = raw.slice(cursor);
+        const strayTrailMatch = after.match(/^[ \t]*\.?[ \t]*(?=$)/);
+        if (strayTrailMatch && hasCompanionCiteTpl) {
+            cursor += strayTrailMatch[0].length;
+        }
+    }
+    outParts.push(raw.slice(cursor));
+    const cleaned = outParts.join('').trim();
+    return {
+        content: cleaned,
+        changed: cleaned !== raw,
+        removedCount: toStrip.length
+    };
+}
+
+function hasRedundantCitationHtmlEcho(rawContent) {
+    return stripRedundantCitationHtmlEcho(rawContent).changed;
+}
+
 function parseCitationTemplateStructure(content) {
     const raw = String(content || '');
     const ignored = getIgnoredRanges(raw);
@@ -774,11 +1099,14 @@ function inspectRefOpeningTagHealth(fullRaw) {
 function scoreCitationReferenceQuality(refObj, options) {
     const opts = options || {};
     const conflictedNamesSet = opts.conflictedNamesSet instanceof Set ? opts.conflictedNamesSet : null;
-    const raw = String((refObj && refObj.content) || '');
-    const uncommented = raw.replace(/<!--[\s\S]*?-->/g, ' ').trim();
-    const tpl = parseCitationTemplateStructure(raw);
+    const raw = String((refObj && (refObj.rawContent !== undefined ? refObj.rawContent : refObj.content)) || '');
+    const echoSanitized = stripRedundantCitationHtmlEcho(raw);
+    const effectiveRaw = echoSanitized.content;
+    const uncommented = effectiveRaw.replace(/<!--[\s\S]*?-->/g, ' ').trim();
+    const tpl = parseCitationTemplateStructure(effectiveRaw);
     const hasWebarchive = /\{\{\s*webarchive\b/i.test(uncommented);
     const tagHealth = inspectRefOpeningTagHealth(refObj && refObj.fullRaw);
+    const hasStandaloneCs1Html = !tpl.found && /<\s*cite\b[^>]*(?:\bdata-ve-ignore\b|\bclass\s*=\s*(?:"[^"]*\b(?:citation|cs1|cs2)\b[^"]*"|'[^']*\b(?:citation|cs1|cs2)\b[^']*')|\bid\s*=\s*(?:"CITEREF|'CITEREF|CITEREF))/i.test(raw);
 
     let score = 0;
 
@@ -799,6 +1127,11 @@ function scoreCitationReferenceQuality(refObj, options) {
     }
 
     // 2. Heavy syntax cleanliness penalties
+    if (echoSanitized.changed) {
+        score -= 4000;
+    } else if (hasStandaloneCs1Html) {
+        score -= 2500;
+    }
     if (!tpl.balanced || tpl.syntaxIssues.unbalancedBraces || tpl.syntaxIssues.unbalancedLinks) {
         score -= 15000;
     }
@@ -1108,6 +1441,8 @@ module.exports = {
     parseCitationTemplateStructure,
     inspectRefOpeningTagHealth,
     scoreCitationReferenceQuality,
-    enrichCanonicalCitationTemplate
+    enrichCanonicalCitationTemplate,
+    hasRedundantCitationHtmlEcho,
+    stripRedundantCitationHtmlEcho
 };
 // @bundle-ignore-end

@@ -270,3 +270,31 @@ test('Proactive v6.1: DOM scanner partitions by Hindi ranges (47 से 49 प�
     assert.deepEqual(zDups[1].refs.map((r) => r.id), ['g3', 'g4']);
 });
 
+test('extractDuplicatesFromDOM matches double-wrapped Wayback CS1 ref against live ref with paraphrased title while isolating archive-only snapshots', () => {
+    const doc = makeDoc(`
+        <ol class="references">
+            <li id="who1">
+                <span class="reference-text">
+                    <cite class="citation web cs1"><a rel="nofollow" class="external text" href="https://web.archive.org/web/20150510062432/http://web.archive.org/web/20110629035454/http://www.who.int/mediacentre/factsheets/fs307/en">"World Health Organization Fact Sheet Fact sheet No 307: Asthma"</a>. 2011. <a href="/wiki/%E0%A4%B8%E0%A4%BE%E0%A4%81%E0%A4%9A%E0%A4%BE:Cite_web">cite web</a></cite>
+                </span>
+            </li>
+            <li id="who2">
+                <span class="reference-text">
+                    <cite class="citation web cs1">World Health Organization. <a rel="nofollow" class="external text" href="http://www.who.int/mediacentre/factsheets/fs307/en/">"WHO: Asthma"</a>.</cite>
+                </span>
+            </li>
+            <li id="arch1">
+                <span class="reference-text">Snapshot A: <a href="https://web.archive.org/web/20200101000000/https://dead.example.org/item">Archived copy</a></span>
+            </li>
+            <li id="arch2">
+                <span class="reference-text">Snapshot B: <a href="https://web.archive.org/web/20210101000000/https://dead.example.org/item">Archived copy</a></span>
+            </li>
+        </ol>
+    `);
+
+    const dups = extractDuplicatesFromDOM(doc, 0);
+    assert.equal(dups.length, 1);
+    assert.equal(dups[0].key, 'who.int/mediacentre/factsheets/fs307/en');
+    assert.deepEqual(dups[0].refs.map((r) => r.id), ['who1', 'who2']);
+});
+

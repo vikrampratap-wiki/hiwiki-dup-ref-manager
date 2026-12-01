@@ -95,7 +95,7 @@ function initUnifiedDupRefUI(initialMode, env) {
     }
     if (mwObj && mwObj.util && typeof mwObj.util.addCSS === 'function') {
         mwObj.util.addCSS(
-            '.drm-wrap { background:#fff; border:1px solid #a2a9b1; padding:18px; border-radius:4px; max-width:1040px; font-family:sans-serif; color:#202122; }' +
+            '.drm-wrap { background:#fff; border:1px solid #a2a9b1; padding:18px; border-radius:4px; max-width:1040px; width:100%; box-sizing:border-box; font-family:sans-serif; color:#202122; }' +
             '.drm-tabs { display:flex; gap:6px; border-bottom:2px solid #c8ccd1; margin-bottom:14px; flex-wrap:wrap; }' +
             '.drm-tab-btn { padding:8px 16px; border:1px solid #c8ccd1; border-bottom:none; border-radius:4px 4px 0 0; background:#f8f9fa; color:#54595d; font-weight:bold; font-size:13px; cursor:pointer; margin-bottom:-2px; }' +
             '.drm-tab-btn.drm-tab-active { background:#fff; color:#3366cc; border-color:#3366cc; border-bottom:2px solid #fff; }' +
@@ -104,10 +104,19 @@ function initUnifiedDupRefUI(initialMode, env) {
             '.drm-row { display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end; }' +
             '.drm-label { display:block; font-size:12px; font-weight:bold; color:#54595d; margin-bottom:4px; }' +
             '.drm-input, .drm-select { width:100%; padding:5px 7px; border:1px solid #a2a9b1; border-radius:3px; background:#fff; box-sizing:border-box; font-size:13px; }' +
-            '.drm-diff-cell { background:#f8f9fa !important; padding:10px !important; }' +
+            '.drm-results-table-wrap { width:100%; max-width:100%; overflow-x:auto; box-sizing:border-box; }' +
+            '.drm-results-table { width:100% !important; max-width:100%; table-layout:fixed; border-collapse:collapse; margin:0; font-size:13px; box-sizing:border-box; }' +
+            '.drm-results-table th, .drm-results-table td { overflow-wrap:anywhere; word-wrap:break-word; vertical-align:top; min-width:0; box-sizing:border-box; }' +
+            '.drm-results-title-cell a { overflow-wrap:anywhere; word-wrap:break-word; }' +
+            '.drm-results-details-cell ul { margin:0; padding-left:18px; min-width:0; max-width:100%; }' +
+            '.drm-results-details-cell li, .drm-results-details-cell label { overflow-wrap:anywhere; word-wrap:break-word; max-width:100%; line-height:1.45; }' +
+            '.drm-detail-url, .drm-results-details-cell a, .drm-results-details-cell code { overflow-wrap:anywhere; word-break:break-all; }' +
+            '.drm-diff-cell { background:#f8f9fa !important; padding:10px !important; max-width:100%; min-width:0; }' +
             '.drm-diff-header { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px; padding-bottom:6px; border-bottom:1px solid #c8ccd1; font-size:12px; }' +
-            '.drm-diff-scroll { max-height:400px; overflow:auto; background:#fff; border:1px solid #c8ccd1; padding:6px; border-radius:3px; }' +
-            '.drm-diff-scroll table.diff { width:100%; margin:0; font-size:12px; table-layout:fixed; word-wrap:break-word; }' +
+            '.drm-diff-header code { overflow-wrap:anywhere; word-break:break-word; }' +
+            '.drm-diff-scroll { max-height:400px; overflow:auto; width:100%; max-width:100%; box-sizing:border-box; background:#fff; border:1px solid #c8ccd1; padding:6px; border-radius:3px; }' +
+            '.drm-diff-scroll table.diff { width:100%; margin:0; font-size:12px; table-layout:fixed; word-wrap:break-word; overflow-wrap:anywhere; }' +
+            '.drm-diff-scroll table.diff td { overflow-wrap:anywhere; word-break:break-word; }' +
             VISUAL_PREVIEW_CSS
         );
     }
@@ -351,17 +360,19 @@ function initUnifiedDupRefUI(initialMode, env) {
         '<button id="drm-clear-table-btn" type="button" class="mw-ui-button" style="padding:4px 10px; font-size:12px; cursor:pointer;" disabled>पूरी तालिका साफ़ करें</button>' +
         '</div>' +
         '</div>' +
-        '<table class="wikitable" style="width:100%; margin:0; font-size:13px;">' +
+        '<div class="drm-results-table-wrap">' +
+        '<table class="wikitable drm-results-table" style="width:100%; table-layout:fixed; margin:0; font-size:13px;">' +
         '<thead>' +
         '<tr style="background:#eaecf0;">' +
-        '<th style="width:20%;">पृष्ठ शीर्षक</th>' +
-        '<th style="width:45%;">विवरण (द्विरुक्त URL अथवा एकीकृत सन्दर्भ)</th>' +
+        '<th style="width:17%;">पृष्ठ शीर्षक</th>' +
+        '<th style="width:48%;">विवरण (द्विरुक्त URL अथवा एकीकृत सन्दर्भ)</th>' +
         '<th style="width:13%; text-align:center;">साँचा / स्थिति</th>' +
         '<th style="width:22%; text-align:center;">कार्यवाही</th>' +
         '</tr>' +
         '</thead>' +
         '<tbody id="drm-results-tbody"></tbody>' +
         '</table>' +
+        '</div>' +
         '</div>' +
 
         '<div>' +
@@ -895,7 +906,7 @@ function initUnifiedDupRefUI(initialMode, env) {
             removeTplIfClean ? 'if_clean' : false,
             opts
         );
-        if (!removeTplIfClean && removeTpl && (analysis.mergedCount > 0 || analysis.collapsedRepeatCount > 0) && !analysis.hasRemainingDuplicates) {
+        if (!removeTplIfClean && removeTpl && (analysis.mergedCount > 0 || analysis.collapsedRepeatCount > 0 || analysis.cleanedCiteEchoCount > 0) && !analysis.hasRemainingDuplicates) {
             analysis = consolidateDuplicateRefsInWikitext(wikitext, matchRule, minSimPct, 'if_clean', opts);
         }
         return analysis;
@@ -1044,8 +1055,8 @@ function initUnifiedDupRefUI(initialMode, env) {
             .attr('data-row-type', rowType)
             .attr('data-done', isDone ? '1' : '0')
             .append(
-                $j('<td>').html('<a href="' + esc(getPageUrl(pageTitle)) + '" target="_blank" style="font-weight:bold;">' + esc(pageTitle) + '</a>'),
-                $j('<td>').html(detailsHtml),
+                $j('<td class="drm-results-title-cell">').html('<a href="' + esc(getPageUrl(pageTitle)) + '" target="_blank" style="font-weight:bold;">' + esc(pageTitle) + '</a>'),
+                $j('<td class="drm-results-details-cell">').html(detailsHtml),
                 $j('<td style="text-align:center;">').html(statusHtml),
                 $j('<td style="text-align:center;">').html(actionHtml)
             );
@@ -1064,12 +1075,12 @@ function initUnifiedDupRefUI(initialMode, env) {
                 return '<b>[' + esc(refNum) + ']</b>' + simText;
             }).join(', ');
             const labelHtml = (d.url && /^https?:\/\//i.test(d.url))
-                ? '<a href="' + esc(d.url) + '" target="_blank" rel="noopener noreferrer" style="word-break:break-all;">' + esc(d.url) + '</a>'
-                : '<code style="word-break:break-all;">' + esc(d.key || d.url || '') + '</code>';
+                ? '<a class="drm-detail-url" href="' + esc(d.url) + '" target="_blank" rel="noopener noreferrer" style="overflow-wrap:anywhere; word-break:break-all;">' + esc(d.url) + '</a>'
+                : '<code class="drm-detail-url" style="overflow-wrap:anywhere; word-break:break-all;">' + esc(d.key || d.url || '') + '</code>';
             const lowSimWarn = (state.currentMinSimPct === 0 && typeof d.minSim === 'number' && d.minSim < 40)
                 ? ' <span class="drm-lowsim-warn" style="color:#ac6600; background:#fef6e7; border:1px solid #fc3; border-radius:2px; padding:1px 5px; font-size:11px; font-weight:bold;">⚠ कम समानता (' + esc(d.minSim) + '%)</span>'
                 : '';
-            detailsHtml += '<li style="margin-bottom:3px;">' + labelHtml + ' — क्रमांक: ' + refBadges + lowSimWarn + '</li>';
+            detailsHtml += '<li style="margin-bottom:4px; overflow-wrap:anywhere; word-wrap:break-word;">' + labelHtml + ' — क्रमांक: ' + refBadges + lowSimWarn + '</li>';
         }
         detailsHtml += '</ul>';
 
@@ -1110,6 +1121,9 @@ function initUnifiedDupRefUI(initialMode, env) {
                 const canonicalBadge = d.canonicalUpgraded
                     ? ' <span class="drm-canonical-badge" style="color:#5b21b6; background:#f3e8ff; border:1px solid #c4b5fd; border-radius:2px; padding:0 4px; font-size:11px; font-weight:bold;" title="सबसे उचित और मानक सन्दर्भ को मुख्य चुना गया">(प्रामाणिक चयन)</span>'
                     : '';
+                const citeEchoBadge = d.cleanedCiteEcho
+                    ? ' <span class="drm-cite-echo-badge" style="color:#14866d; font-size:11px; font-weight:bold;" title="सन्दर्भ के भीतर दोहराया गया HTML cite टैग हटाया गया">(दोहराया &lt;cite&gt; साफ़)</span>'
+                    : '';
                 const enrichedBadge = (Array.isArray(d.enrichedFields) && d.enrichedFields.length > 0)
                     ? ' <span class="drm-enriched-badge" style="color:#14866d; font-size:11px; font-weight:bold;" title="अन्य सन्दर्भ से सुरक्षित समाहित पैरामीटर">(+समाहित: ' + esc(d.enrichedFields.join(', ')) + ')</span>'
                     : '';
@@ -1118,18 +1132,28 @@ function initUnifiedDupRefUI(initialMode, env) {
                 const simWarnBadge = (effectiveMinSim === 0 && minSimVal !== null && minSimVal < 40)
                     ? ' <span class="drm-lowsim-warn" style="color:#ac6600; background:#fef6e7; border:1px solid #fc3; border-radius:2px; padding:1px 5px; font-size:11px; font-weight:bold;">⚠ कम समानता (' + esc(minSimVal) + '%)</span>'
                     : '';
-                detailsHtml += '<li style="' + (isChecked ? '' : 'opacity:0.55; ') + 'margin-bottom:2px;"><label style="cursor:pointer;">' +
-                    chkHtml + '<code>name="' + esc(d.refName) + '"</code> — ' + d.count + ' सन्दर्भ एकीकृत (' + esc(d.url) + ')' +
-                    rpBadge + ldrBadge + canonicalBadge + enrichedBadge + simWarnBadge + '</label></li>';
+                detailsHtml += '<li style="' + (isChecked ? '' : 'opacity:0.55; ') + 'margin-bottom:4px; overflow-wrap:anywhere; word-wrap:break-word;"><label style="cursor:pointer; overflow-wrap:anywhere; word-wrap:break-word;">' +
+                    chkHtml + '<code style="overflow-wrap:anywhere; word-break:break-all;">name="' + esc(d.refName) + '"</code> — ' + d.count + ' सन्दर्भ एकीकृत (<span class="drm-detail-url" style="overflow-wrap:anywhere; word-break:break-all;">' + esc(d.url) + '</span>)' +
+                    rpBadge + ldrBadge + canonicalBadge + citeEchoBadge + enrichedBadge + simWarnBadge + '</label></li>';
             }
             if (res.collapsedRepeatCount > 0) {
                 detailsHtml += '<li>' + res.collapsedRepeatCount + ' लगातार दोहराए गए नामित सन्दर्भ टैग हटाए गए</li>';
             }
+            if (res.cleanedCiteEchoCount > 0) {
+                detailsHtml += '<li>' + res.cleanedCiteEchoCount + ' सन्दर्भों से दोहराया गया &lt;cite&gt; HTML साँचा साफ़ किया गया</li>';
+            }
             detailsHtml += '</ul>';
             return detailsHtml;
         }
+        const extraNotes = [];
         if (res.collapsedRepeatCount > 0) {
-            return '<span>' + res.collapsedRepeatCount + ' लगातार दोहराए गए नामित सन्दर्भ टैग हटाए गए</span>';
+            extraNotes.push(res.collapsedRepeatCount + ' लगातार दोहराए गए नामित सन्दर्भ टैग हटाए गए');
+        }
+        if (res.cleanedCiteEchoCount > 0) {
+            extraNotes.push(res.cleanedCiteEchoCount + ' सन्दर्भों से दोहराया गया &lt;cite&gt; HTML साँचा साफ़ किया गया');
+        }
+        if (extraNotes.length > 0) {
+            return '<span>' + extraNotes.join('; ') + '</span>';
         }
         return '<span>कोई द्विरुक्त सन्दर्भ नहीं (केवल रखरखाव साँचा विलोपन)</span>';
     }
@@ -1972,7 +1996,7 @@ function initUnifiedDupRefUI(initialMode, env) {
                     ? ' (wikipedia.org के ' + analysis.skippedWikipediaRefs + ' सन्दर्भ बाहर रखे गए)'
                     : '';
 
-                if (!analysis.changed || (analysis.mergedCount === 0 && analysis.collapsedRepeatCount === 0 && !analysis.templateRemoved)) {
+                if (!analysis.changed || (analysis.mergedCount === 0 && analysis.collapsedRepeatCount === 0 && analysis.cleanedCiteEchoCount === 0 && !analysis.templateRemoved)) {
                     logMsg('अपरिवर्तित (' + esc(realTitle) + '): कोई एकीकरण योग्य द्विरुक्त सन्दर्भ नहीं मिला।' + wpNote, '#54595d');
                     done++;
                     skipped++;

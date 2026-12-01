@@ -77,6 +77,37 @@ function normalizeExternalUrl(rawHref) {
     }
 }
 
+/**
+ * Unwraps nested Wayback Machine archive wrappers (`web.archive.org/web/<ts>/<origUrl>`)
+ * iteratively up to 5 levels, returning the normalized inner external URL or ''.
+ */
+function unwrapWaybackArchiveUrl(rawUrl) {
+    let cur = normalizeExternalUrl(rawUrl);
+    if (!cur) return '';
+    let unwrappedAny = false;
+    for (let hop = 0; hop < 5; hop++) {
+        let host = '';
+        let pathAndRest = '';
+        try {
+            const uObj = new URL(cur);
+            host = uObj.hostname.toLowerCase();
+            pathAndRest = uObj.pathname + uObj.search + uObj.hash;
+        } catch (e) {
+            break;
+        }
+        if (host !== 'web.archive.org' && host !== 'wayback.archive.org' && host !== 'web-beta.archive.org') {
+            break;
+        }
+        const m = pathAndRest.match(/^\/web\/(?:[0-9]{4,14}[a-z_*]*|\*)(?:\/(?:id_|if_|fw_|js_|cs_|im_|mp_|oe_))?\/((?:https?:)?\/\/.+)$/i);
+        if (!m || !m[1]) break;
+        const inner = normalizeExternalUrl(m[1]);
+        if (!inner || inner === cur) break;
+        cur = inner;
+        unwrappedAny = true;
+    }
+    return unwrappedAny ? cur : '';
+}
+
 const _TRACKING_QUERY_PARAMS = new Set([
     'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
     'utm_id', 'utm_name', 'fbclid', 'gclid', 'dclid', 'msclkid',
@@ -715,6 +746,7 @@ function isCompositeCitationWikitext(rawContent) {
 module.exports = {
     isWikipediaUrl,
     normalizeExternalUrl,
+    unwrapWaybackArchiveUrl,
     normalizeUrlKey,
     isGenericRootUrl,
     isIgnoredUrl,

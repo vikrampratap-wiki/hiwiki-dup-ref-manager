@@ -423,3 +423,95 @@ test('Canonical selection v6.5: prefers standard citation template over bare URL
     assert.ok(resSlots.newWikitext.includes('https://web.archive.org/web/20240505/https://slot.example.org/a'));
     assert.ok(resSlots.newWikitext.includes('2024-04-01'));
 });
+
+test('strips redundant ContentTranslation/VE <cite class="citation ... cs1"> HTML echoes inside <ref> without harming distinct citations', () => {
+    const { scoreCitationReferenceQuality, stripRedundantCitationHtmlEcho } = require('../../../src/core/templateOps');
+
+    const wt = [
+        'तथ्य १<ref name="Vol - I 2002">{{Cite book|title=Sansad Bangali Charitavidhan (Bengali)|last=Vol - I|first=Subodh C. Sengupta & Anjali Basu|publisher=Sahitya Sansad|year=2002|isbn=81-85626-65-0|location=Kolkata|pages=545}}<cite class="citation book cs1" data-ve-ignore="true" id="CITEREFVol_-_I2002">Vol - I, Subodh C. Sengupta & Anjali Basu (2002). \'\'Sansad Bangali Charitavidhan (Bengali)\'\'. Kolkata: Sahitya Sansad. p.&nbsp;545. [[अंतर्राष्ट्रीय मानक पुस्तक संख्या|ISBN]]&nbsp;[[विशेष:पुस्तक स्रोत/81-85626-65-0|<bdi>81-85626-65-0</bdi>]].</cite></ref>',
+        'तथ्य २<ref>{{Cite book|url=https://books.google.com/books?id=ZlyDot9RyGcC&q=Satish+Chandra+Vidyabhusan&pg=PA37|title=Collected Papers on Buddhist Studies|last=Padmanabh S. Jaini|year=2001|isbn=9788120817760|access-date=May 2, 2018}}</ref>',
+        'तथ्य ३<ref name="Padmanabh S. Jaini 2018">{{Cite book|url=https://books.google.com/books?id=ZlyDot9RyGcC&q=Satish+Chandra+Vidyabhusan&pg=PA37|title=Collected Papers on Buddhist Studies|last=Padmanabh S. Jaini|year=2001|isbn=9788120817760|access-date=May 2, 2018}}<cite class="citation book cs1" data-ve-ignore="true" id="CITEREFPadmanabh_S._Jaini2001">Padmanabh S. Jaini (2001). [https://books.google.com/books?id=ZlyDot9RyGcC&q=Satish+Chandra+Vidyabhusan&pg=PA37 \'\'Collected Papers on Buddhist Studies\'\']. [[अंतर्राष्ट्रीय मानक पुस्तक संख्या|ISBN]]&nbsp;[[Special:BookSources/9788120817760|<bdi>9788120817760</bdi>]]<span class="reference-accessdate">. Retrieved <span class="nowrap">May 2,</span> 2018</span>.</cite></ref>',
+        'तथ्य ४<ref name="CleanPref">{{Cite web|url=https://example.org/clean|title=Clean Source}}</ref> व <ref><cite class="citation web cs1" data-ve-ignore="true" id="CITEREFClean">Clean Source ([https://example.org/clean link])</cite></ref>'
+    ].join('\n');
+
+    // Clean {{Cite book}} scores strictly higher than corrupted {{Cite book}}<cite ...> or standalone <cite ...>
+    const cleanScore = scoreCitationReferenceQuality({
+        content: '{{Cite book|url=https://books.google.com/books?id=ZlyDot9RyGcC|title=Collected Papers on Buddhist Studies|isbn=9788120817760}}',
+        fullRaw: '<ref>...</ref>'
+    });
+    const echoScore = scoreCitationReferenceQuality({
+        content: '{{Cite book|url=https://books.google.com/books?id=ZlyDot9RyGcC|title=Collected Papers on Buddhist Studies|isbn=9788120817760}}<cite class="citation book cs1" data-ve-ignore="true" id="CITEREFPadmanabh_S._Jaini2001">Collected Papers on Buddhist Studies 9788120817760</cite>',
+        fullRaw: '<ref>...</ref>'
+    });
+    assert.ok(cleanScore > echoScore, 'Clean template must outscore redundant <cite> echo template');
+
+    const res = consolidateDuplicateRefsInWikitext(wt, 'url_and_sim', 50, false);
+    assert.equal(res.changed, true);
+    assert.equal(res.mergedCount, 2, 'Should consolidate both Jaini pair and CleanPref pair even at minSim=50');
+    assert.ok(res.cleanedCiteEchoCount >= 1, 'Should also strip redundant <cite> HTML echo from standalone Vol - I ref');
+    assert.ok(!/<cite\b/i.test(res.newWikitext), 'Output must never retain duplicated <cite class="citation ..."> HTML echoes alongside templates');
+    assert.ok(res.newWikitext.includes('<ref name="Vol - I 2002">{{Cite book|title=Sansad Bangali Charitavidhan (Bengali)|last=Vol - I|first=Subodh C. Sengupta & Anjali Basu|publisher=Sahitya Sansad|year=2002|isbn=81-85626-65-0|location=Kolkata|pages=545}}</ref>'));
+    assert.ok(res.newWikitext.includes('<ref name="Padmanabh S. Jaini 2018">{{Cite book|url=https://books.google.com/books?id=ZlyDot9RyGcC&q=Satish+Chandra+Vidyabhusan&pg=PA37|title=Collected Papers on Buddhist Studies|last=Padmanabh S. Jaini|year=2001|isbn=9788120817760|access-date=May 2, 2018}}</ref>'));
+    assert.ok(buildFixEditSummary(res).includes('<cite>'));
+    assert.ok(buildFixShortNote(res).includes('<cite>'));
+
+    // Guard: never strip a distinct <cite> source if it is a genuinely different work in a bundled ref
+    const distinctBundled = '{{Cite book|title=Alpha History|isbn=9780140449334}}; <cite class="citation book cs1" id="CITEREFOther2020">Completely Unrelated Author (2020). \'\'Omega Physics\'\'. ISBN 9780198520115.</cite>';
+    const guardRes = stripRedundantCitationHtmlEcho(distinctBundled);
+    assert.equal(guardRes.changed, false, 'Distinct cited book in a bundled footnote must be preserved');
+});
+
+test('useRpTemplate propagates {{rp}} to pre-existing self-closing/{{r}} calls and avoids orphaning conflicted active definitions', () => {
+    // 1. Pre-existing self-closing refs (both before & after defs, including master chosenName and {{r|...}})
+    const rpSelfClosingWt = [
+        'पहले<ref name="GINA_2011_page3"/> और मास्टर<ref name="GINA_2011_page18" /> व पहले से<ref name="GINA2011p2" />{{rp|9}}।',
+        'शार्ट<ref name="GINA_2011_page18">{{harvnb|GINA|2011|p=18}}</ref>।',
+        'दूसरा<ref name="GINA_2011_page3">{{harvnb|GINA|2011|p=3}}</ref>।',
+        'तीसरा<ref name="GINA2011p2">{{harvnb|GINA|2011|pp=2–5}}</ref>।',
+        'बाद में<ref name="GINA2011p2" /> तथा {{r|GINA2011p2}} व {{r|GINA_2011_page3|GINA2011p2}}।'
+    ].join('\n');
+
+    const rpSelfRes = consolidateDuplicateRefsInWikitext(rpSelfClosingWt, 'url_and_sim', 0, false, { useRpTemplate: true });
+    assert.equal(rpSelfRes.changed, true);
+    assert.equal(rpSelfRes.mergedCount, 2);
+    assert.ok(rpSelfRes.newWikitext.includes('पहले<ref name="GINA_2011_page18" />{{rp|3}}'));
+    assert.ok(rpSelfRes.newWikitext.includes('मास्टर<ref name="GINA_2011_page18" />{{rp|18}}'));
+    assert.ok(rpSelfRes.newWikitext.includes('पहले से<ref name="GINA_2011_page18" />{{rp|9}}'));
+    assert.ok(!rpSelfRes.newWikitext.includes('{{rp|9}}{{rp|'), 'Must not duplicate existing {{rp|9}}');
+    assert.ok(rpSelfRes.newWikitext.includes('<ref name="GINA_2011_page18">{{harvnb|GINA|2011}}</ref>{{rp|18}}'));
+    assert.ok(rpSelfRes.newWikitext.includes('बाद में<ref name="GINA_2011_page18" />{{rp|2–5}}'));
+    assert.ok(rpSelfRes.newWikitext.includes('{{r|GINA_2011_page18}}{{rp|2–5}}'));
+    assert.ok(rpSelfRes.newWikitext.includes('{{r|GINA_2011_page18|GINA_2011_page18|p1=3|p2=2–5}}'));
+
+    // 2. Conflicted ref names (like NHLBI07p213 p=213 vs p=560 in hiwiki [[दमा]]):
+    // When active first definition merges in RP mode, pre-existing self-closing calls must inherit
+    // chosenName + first definition's page locator instead of becoming orphaned Cite errors!
+    const conflictedRpWt = [
+        'मुख<ref name="NHLBI07p169">{{harvnb|NHLBI Guideline|2007|pp=169–172}}</ref>',
+        'प्रथम<ref name="NHLBI07p213">{{harvnb|NHLBI Guideline|2007|p=213}}</ref>',
+        'द्वितीय<ref name="NHLBI07p213">{{harvnb|NHLBI Guideline|2007|p=560}}</ref>',
+        'पुनः<ref name="NHLBI07p213" /> तथा पुनः<ref name="NHLBI07p213" />।'
+    ].join('\n');
+
+    const conflictedRpRes = consolidateDuplicateRefsInWikitext(conflictedRpWt, 'url_and_sim', 0, false, { useRpTemplate: true });
+    assert.equal(conflictedRpRes.mergedCount, 2);
+    assert.ok(!conflictedRpRes.newWikitext.includes('NHLBI07p213'), 'Conflicted active+secondary defs merged: zero orphaned NHLBI07p213 should remain');
+    assert.ok(conflictedRpRes.newWikitext.includes('प्रथम<ref name="NHLBI07p169" />{{rp|213}}'));
+    assert.ok(conflictedRpRes.newWikitext.includes('द्वितीय<ref name="NHLBI07p169" />{{rp|560}}'));
+    assert.ok(conflictedRpRes.newWikitext.includes('पुनः<ref name="NHLBI07p169" />{{rp|213}}'));
+
+    // 3. Conflicted name in normal mode when firstDef merges while second def remains standalone:
+    // self-closing call & follow must follow firstDef (alpha), NOT get orphaned or hijacked by second def (beta)
+    const conflictedFirstMergesWt = [
+        'A<ref name="dup">{{cite web|url=https://alpha.example.org/a|title=Alpha}}</ref>',
+        'B<ref name="dup">{{cite web|url=https://beta.example.org/b|title=Beta}}</ref>',
+        'C<ref>{{cite web|url=https://alpha.example.org/a|title=Alpha}}</ref>',
+        'D<ref name="dup" /> <ref follow="dup">More Alpha</ref>'
+    ].join('\n');
+
+    const firstMergeRes = consolidateDuplicateRefsInWikitext(conflictedFirstMergesWt, 'url_and_sim', 0, false);
+    assert.equal(firstMergeRes.mergedCount, 1);
+    assert.ok(firstMergeRes.newWikitext.includes('<ref name="alpha_1">{{cite web|url=https://alpha.example.org/a|title=Alpha}}</ref>'));
+    assert.ok(firstMergeRes.newWikitext.includes('B<ref name="dup">{{cite web|url=https://beta.example.org/b|title=Beta}}</ref>'));
+    assert.ok(firstMergeRes.newWikitext.includes('D<ref name="alpha_1" /> <ref follow="alpha_1">More Alpha</ref>'));
+});

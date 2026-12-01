@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const {
     isWikipediaUrl,
     normalizeExternalUrl,
+    unwrapWaybackArchiveUrl,
     normalizeUrlKey,
     isGenericRootUrl,
     isIgnoredUrl,
@@ -167,4 +168,17 @@ test('Proactive v6.1: {{Webarchive|url=...}} does not block primary bracketed ex
 
     assert.equal(isGenericRootUrl('https://example.gov.in/default.aspx'), true);
     assert.equal(isGenericRootUrl('https://example.gov.in/index.aspx'), true);
+});
+
+test('unwrapWaybackArchiveUrl iteratively unwraps nested Wayback archive wrappers', () => {
+    assert.equal(
+        unwrapWaybackArchiveUrl('https://web.archive.org/web/20150510062432/http://web.archive.org/web/20110629035454/http://www.who.int/mediacentre/factsheets/fs307/en'),
+        'http://www.who.int/mediacentre/factsheets/fs307/en'
+    );
+    assert.equal(
+        unwrapWaybackArchiveUrl('https://web.archive.org/web/20200101id_/https://example.org/story?a=1'),
+        'https://example.org/story?a=1'
+    );
+    assert.equal(unwrapWaybackArchiveUrl('https://example.org/story'), '');
+    assert.equal(unwrapWaybackArchiveUrl('https://web.archive.org/save/https://example.org'), '');
 });
